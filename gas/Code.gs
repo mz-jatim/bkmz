@@ -19,6 +19,18 @@ var MAJELIS_COLS = ['id','owner_key','name','region','address','wirid_days','wir
 var AGENDA_COLS = ['id','kind','title','date','time','place','description'];
 var NDY_COLS = ['id','title','body'];
 var JSON_COLS = { wirid_days:1, pengurus:1, facilities:1, photos:1 };
+/* ID Spreadsheet & folder Drive BKMZ (boleh diganti, kosongkan untuk buat baru) */
+var SPREADSHEET_ID_TETAP = '1JuLQg0j20SrHn98LkvgDvctyoNFG3Z7Kk8D0xYRa7Sk';
+var PHOTO_FOLDER_ID_TETAP = '1d0-_xBA1B6lu1bQ-d7fS87QrRZCBfgxL';
+/* Jalankan fungsi setup() ini SEKALI dari editor untuk membuat sheet
+   majelis, agenda, ndy. Fungsi lain jangan dijalankan manual. */
+function setup() {
+  sheet('majelis', MAJELIS_COLS);
+  sheet('agenda', AGENDA_COLS);
+  sheet('ndy', NDY_COLS);
+  photoFolder();
+  Logger.log('Setup selesai. Sheet dan folder foto siap.');
+}
 
 function doGet() { return out({ ok:true, data:'BKMZ API aktif' }); }
 function doPost(e) {
@@ -54,7 +66,7 @@ function checkAdmin(req) {
 /* ---------- Spreadsheet ---------- */
 function db() {
   var props = PropertiesService.getScriptProperties();
-  var id = props.getProperty('SPREADSHEET_ID');
+  var id = props.getProperty('SPREADSHEET_ID') || SPREADSHEET_ID_TETAP;
   var ss = id ? SpreadsheetApp.openById(id) : SpreadsheetApp.create('BKMZ Database');
   if (!id) props.setProperty('SPREADSHEET_ID', ss.getId());
   return ss;
@@ -149,7 +161,7 @@ function saveMajelis(row) {
 /* ---------- Foto ke Google Drive ---------- */
 function photoFolder() {
   var props = PropertiesService.getScriptProperties();
-  var id = props.getProperty('PHOTO_FOLDER_ID');
+  var id = props.getProperty('PHOTO_FOLDER_ID') || PHOTO_FOLDER_ID_TETAP;
   if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
   var folder = DriveApp.createFolder('BKMZ Foto MZ');
   props.setProperty('PHOTO_FOLDER_ID', folder.getId());
