@@ -1,10 +1,19 @@
 
+export type Pengurus = { name: string; role: string; phone: string };
+export type MajelisPhoto = { id: number; caption: string; url: string };
 export type Majelis = {
   id: number; name: string; region: string; address: string;
   wiridDays: string[]; wiridTime: string; description: string;
   contact: string; mine: boolean; updatedAt: string;
   /* Layout layar MZ seperti TV masjid */
   iqomahMinutes: number; runningText: string; jumatInfo: string;
+  /* Titik koordinat untuk petunjuk arah & MZ terdekat */
+  latitude: number | null; longitude: number | null;
+  pengurus: Pengurus[];
+  capacityMale: number; capacityFemale: number;
+  facilities: string[]; facilityNote: string;
+  panoramaUrl: string;
+  photoUrl: string | null; photos: MajelisPhoto[];
 };
 export type Agenda = {
   id: number; kind: "itikaf" | "pelatihan"; title: string; date: string;

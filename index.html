@@ -3,5 +3,8 @@
 <title>BKMZ Jakarta — Badan Kerjasama Majelis Zikir</title>
 <meta name="description" content="Yayasan Abdul Khalik Fajduani. Membangun Generasi Bersyukur, Berilmu, dan Bermanfaat."/>
 <link rel="icon" href="./logo.png"/><link rel="manifest" href="./manifest.webmanifest"/>
-<meta name="theme-color" content="#1d4a38"/></head>
-<body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>
+<meta name="theme-color" content="#1d4a38"/>
+<script src="./config.js"></script></head>
+<body><div id="root"></div><script type="module" src="/src/main.tsx"></script>
+<script>if("serviceWorker" in navigator){addEventListener("load",function(){navigator.serviceWorker.register("./sw.js").catch(function(){})})}</script>
+</body></html>

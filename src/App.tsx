@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, BookOpen, CalendarDays, Check, ChevronRight, Clock, GraduationCap,
-  Headphones, Heart, Home, Landmark, LocateFixed, MapPin, Moon, MoonStar, Pause,
+  ArrowLeft, BookOpen, CalendarDays, Camera, Check, ChevronRight, Clock, GraduationCap,
+  Headphones, Heart, Home, Landmark, LocateFixed, MapPin, Moon, MoonStar, Navigation, Pause,
   Pencil, Play, Plus, RefreshCw, ScrollText, Search, Sparkles, Sunrise, Sunset,
   Trash2, Tv, User, Users, X,
 } from "lucide-react";
-import { client, SdkRequestError } from "./client";
+import { client, SdkRequestError, uploadBlob } from "./client";
 import {
   api, type Agenda, type Doa, type Majelis, type Ndy,
   type PrayerSchedule, type Session, type SuratDetail, type SuratMeta, type TafsirItem,
@@ -15,7 +15,21 @@ import quranImg from "./assets/quran_popout.png";
 import lenteraImg from "./assets/lentera_popout.png";
 import logoImg from "./assets/logo_yakf.png";
 
-type View = "intro" | "home" | "quran" | "sebaran" | "jadwal" | "profil" | "mz";
+type View = "intro" | "home" | "quran" | "sebaran" | "jadwal" | "profil" | "mz" | "tv";
+/* Tautan dashboard tiap MZ: tambahkan fragmen ini di akhir tautan aplikasi
+   yang dibagikan, misalnya …#/mz/3/tv — membukanya langsung menampilkan
+   layar TV MZ nomor 3 tanpa intro dan tanpa menu, siap dipasang di
+   TV Android / layar utama HP. Nomor MZ tetap sama walau nama MZ diubah. */
+const mzHash = (id: number) => `#/mz/${id}`;
+const mzTvHash = (id: number) => `#/mz/${id}/tv`;
+function parseRoute(): { view: View; id: number | null } {
+  const hash = window.location.hash;
+  const mz = hash.match(/^#\/mz\/(\d+)(\/tv)?\/?$/);
+  if (mz) return { view: mz[2] ? "tv" : "mz", id: Number(mz[1]) };
+  const page = hash.match(/^#\/(home|quran|sebaran|jadwal|profil)\/?$/);
+  if (page) return { view: page[1] as View, id: null };
+  return { view: "intro", id: null };
+}
 type JadwalTab = "wirid" | "itikaf" | "pelatihan" | "shalat";
 const DAYS = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"] as const;
 
@@ -29,6 +43,23 @@ const fmtMins = (mins: number) => {
   const t = ((mins % 1440) + 1440) % 1440;
   return `${String(Math.floor(t / 60)).padStart(2, "0")}.${String(t % 60).padStart(2, "0")}`;
 };
+/* Titik koordinat MZ: petunjuk arah + jarak MZ terdekat (tanpa peta gambar) */
+const hasCoords = (m: Majelis) => m.latitude !== null && m.longitude !== null;
+const directionsUrl = (m: Majelis) =>
+  `https://www.google.com/maps/dir/?api=1&destination=${m.latitude},${m.longitude}`;
+function distanceKm(aLat: number, aLng: number, bLat: number, bLng: number) {
+  const R = 6371, dLat = ((bLat - aLat) * Math.PI) / 180, dLng = ((bLng - aLng) * Math.PI) / 180;
+  const s = Math.sin(dLat / 2) ** 2
+    + Math.cos((aLat * Math.PI) / 180) * Math.cos((bLat * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+const fmtDistance = (km: number) =>
+  km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(km < 10 ? 1 : 0).replace(".", ",")} km`;
+const FACILITY_OPTIONS = [
+  "Ruang ganti", "Dapur", "Tempat wudlu pria", "Tempat wudlu wanita",
+  "Tempat kajian", "Ruang itikaf / menginap", "Parkir", "Toilet",
+  "AC / kipas", "Perpustakaan", "Ruang anak", "Koperasi / kantin",
+];
 
 /* ---------- Jadwal shalat: lewat server aplikasi, bukan browser ----------
    Error di konsol pengguna (403 + Permissions-Policy geolocation) berasal
@@ -259,18 +290,107 @@ function TvMasjidCard() {
   );
 }
 
+/* Tautan dashboard satu MZ + cara memasangnya di TV Android / HP.
+   Tautannya adalah tautan aplikasi ini (tombol Bagikan di atas) ditambah
+   fragmen di bawah; membukanya langsung ke layar TV MZ tersebut.
+   Di dalam bingkai Meta AI tombol instal PWA tidak muncul — instalasi
+   dilakukan dari browser TV/HP setelah tautan dibuka di sana. */
+function DashboardLinkPanel({ m }: { m: Majelis }) {
+  const [showSteps, setShowSteps] = useState(false);
+  const [installEvent, setInstallEvent] = useState<{ prompt: () => Promise<void> } | null>(null);
+  const [installMsg, setInstallMsg] = useState("");
+  useEffect(() => {
+    const onPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallEvent(e as unknown as { prompt: () => Promise<void> });
+    };
+    window.addEventListener("beforeinstallprompt", onPrompt);
+    return () => window.removeEventListener("beforeinstallprompt", onPrompt);
+  }, []);
+  const install = async () => {
+    if (!installEvent) return;
+    try {
+      await installEvent.prompt();
+      setInstallEvent(null);
+      setInstallMsg("Ikuti dialog instalasi dari browser untuk memasang dashboard ini.");
+    } catch {
+      setInstallMsg("Instalasi dibatalkan browser. Pakai menu browser: Tambahkan ke layar utama.");
+    }
+  };
+  return (
+    <section className="rounded-[1.8rem] border border-[var(--gold)] bg-[var(--gold-soft)]/40 p-5" aria-label={`Tautan dashboard ${m.name}`}>
+      <p className="flex items-center gap-2 font-bold text-[var(--green)]">
+        <Tv size={19} className="text-[var(--gold)]" /> Link dashboard TV {m.name}
+      </p>
+      <p className="mt-2 text-sm leading-relaxed text-[var(--ink)]">
+        Tambahkan fragmen ini di akhir tautan aplikasi BKMZ (tautan dari tombol Bagikan):
+      </p>
+      <p className="mt-2 break-all rounded-2xl bg-[var(--green)] px-4 py-3 text-center font-mono text-base font-bold text-[var(--gold-soft)]">
+        {mzTvHash(m.id)}
+      </p>
+      <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
+        Contoh bentuk lengkapnya: <span className="break-all font-semibold text-[var(--ink)]">tautan-aplikasi-bkmz{mzTvHash(m.id)}</span>.
+        Membukanya langsung menampilkan layar TV MZ ini — tanpa intro, tanpa menu —
+        dan nomor {m.id} tidak berubah walau nama MZ diganti. Mikroweb-nya:{" "}
+        <span className="font-mono font-bold text-[var(--green)]">{mzHash(m.id)}</span>
+      </p>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <a href={mzTvHash(m.id)}
+          className="flex items-center gap-1.5 rounded-full bg-[var(--green)] px-5 py-3 text-sm font-bold text-white">
+          <Tv size={16} /> Buka dashboard TV
+        </a>
+        {installEvent && (
+          <button onClick={() => void install()}
+            className="rounded-full bg-[var(--gold-soft)] px-5 py-3 text-sm font-bold text-[var(--green)]">
+            Instal di perangkat ini
+          </button>
+        )}
+        <button onClick={() => setShowSteps(!showSteps)} aria-expanded={showSteps}
+          className="flex items-center gap-1.5 rounded-full bg-white px-5 py-3 text-sm font-bold text-[var(--green)]">
+          Cara pasang di TV Android / HP
+          <ChevronRight size={15} className={`transition ${showSteps ? "rotate-90" : ""}`} />
+        </button>
+      </div>
+      {installMsg && <p className="mt-3 text-sm font-semibold text-[var(--green)]">{installMsg}</p>}
+      {showSteps && (
+        <div className="mt-4 grid gap-3 text-sm leading-relaxed text-[var(--ink)] sm:grid-cols-2">
+          <div className="rounded-3xl bg-white/80 p-4">
+            <p className="font-bold text-[var(--green)]">TV Android / Android TV Box</p>
+            <ol className="mt-2 list-decimal space-y-1.5 pl-5">
+              <li>Buka browser di TV (Chrome atau browser bawaan).</li>
+              <li>Ketik tautan aplikasi BKMZ lalu tambahkan <span className="font-mono font-bold">{mzTvHash(m.id)}</span> di akhirnya, atau kirim tautannya ke TV lalu buka.</li>
+              <li>Dashboard MZ langsung tampil penuh. Ketuk <b>Layar penuh</b> di dashboard agar memenuhi TV.</li>
+              <li>Bila browser TV punya menu <b>Tambahkan ke layar utama</b>, pakai itu supaya dashboard bisa dibuka dari home TV seperti aplikasi.</li>
+              <li>Matikan screen saver / mode tidur TV agar layar jadwal tidak padam saat majelis berjalan.</li>
+            </ol>
+          </div>
+          <div className="rounded-3xl bg-white/80 p-4">
+            <p className="font-bold text-[var(--green)]">HP (PWA / layar utama)</p>
+            <ol className="mt-2 list-decimal space-y-1.5 pl-5">
+              <li>Buka tautan aplikasi BKMZ + <span className="font-mono font-bold">{mzTvHash(m.id)}</span> di Chrome (Android) atau Safari (iPhone), bukan di dalam aplikasi Meta AI.</li>
+              <li>Android: menu ⋮ → <b>Instal aplikasi</b> atau <b>Tambahkan ke layar utama</b>. iPhone: tombol Bagikan → <b>Tambahkan ke Layar Utama</b>.</li>
+              <li>Ikon dashboard muncul di layar utama dan membukanya langsung ke layar TV MZ ini.</li>
+              <li>Di dalam bingkai Meta AI tombol instal memang tidak disediakan browser, jadi langkah ini dilakukan setelah tautan dibuka di browser HP/TV.</li>
+            </ol>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 const inputCls = "w-full rounded-2xl border border-[var(--line)] bg-white/80 px-4 py-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)]";
 const labelCls = "block text-xs font-bold uppercase tracking-wide text-[var(--muted)] mb-1.5";
 
 export default function App() {
-  const [view, setView] = useState<View>("intro");
+  const [view, setView] = useState<View>(() => parseRoute().view);
   const [session, setSession] = useState<Session>({ signedIn: false, isOwner: false });
   const [majelis, setMajelis] = useState<Majelis[]>([]);
   const [agenda, setAgenda] = useState<Agenda[]>([]);
   const [ndy, setNdy] = useState<Ndy[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(() => parseRoute().id);
   const [now, setNow] = useState(new Date());
   const [remotePrayer, setRemotePrayer] = useState<PrayerSchedule | null>(null);
   const [jadwalTab, setJadwalTab] = useState<JadwalTab>("wirid");
@@ -296,7 +416,28 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
-  const go = (v: View) => { setView(v); window.scrollTo({ top: 0 }); };
+  /* Navigasi lewat hash agar tiap halaman — terutama dashboard TV tiap MZ —
+     punya tautan sendiri yang bisa dibuka langsung dan dipasang di TV/HP. */
+  useEffect(() => {
+    const onHash = () => {
+      const route = parseRoute();
+      setView(route.view);
+      if (route.id !== null) setSelectedId(route.id);
+      window.scrollTo({ top: 0 });
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+  const go = (v: View) => {
+    const hash = v === "intro" ? "#/" : `#/${v}`;
+    if (window.location.hash !== hash) window.location.hash = hash;
+    else { setView(v); window.scrollTo({ top: 0 }); }
+  };
+  const openMz = (id: number) => {
+    setSelectedId(id);
+    if (window.location.hash !== mzHash(id)) window.location.hash = mzHash(id);
+    else { setView("mz"); window.scrollTo({ top: 0 }); }
+  };
   const selected = majelis.find((m) => m.id === selectedId) ?? null;
   const prayers = useMemo(() => prayerTimes(now), [now]);
   const nowMins = now.getHours() * 60 + now.getMinutes();
@@ -324,7 +465,28 @@ export default function App() {
       className="min-h-screen overflow-x-clip bg-[var(--cream)]"
       style={{ boxSizing: "border-box", paddingTop: "var(--safe-area-inset-top)" }}
     >
-      {view === "intro" ? (
+      {view === "tv" ? (
+        selected ? (
+          <MzTvBoard m={selected} go={go} remotePrayer={remotePrayer} agenda={agenda} autoTv />
+        ) : (
+          <div className="mx-auto flex min-h-[calc(100dvh-var(--safe-area-inset-top))] w-full max-w-2xl items-center px-4">
+            <div className="w-full rounded-[2rem] bg-[var(--surface)] p-8 text-center shadow-sm">
+              <LogoMark />
+              <h1 className="font-display mt-3 text-2xl font-bold text-[var(--green)]">Dashboard TV Majelis Zikir</h1>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
+                {loading
+                  ? "Memuat dashboard MZ…"
+                  : loadError || "MZ pada tautan ini belum terdaftar atau sudah dihapus. Periksa nomor MZ di akhir tautan, misalnya #/mz/3/tv."}
+              </p>
+              {!loading && (
+                <button onClick={() => go("sebaran")} className="mt-5 rounded-full bg-[var(--green)] px-5 py-2.5 text-sm font-bold text-white">
+                  Lihat sebaran MZ
+                </button>
+              )}
+            </div>
+          </div>
+        )
+      ) : view === "intro" ? (
         <Intro onStart={() => go("home")} onPrayer={() => { setJadwalTab("shalat"); go("jadwal"); }} />
       ) : (
         <>
@@ -374,23 +536,23 @@ export default function App() {
                 go={go} ndy={ndy} setNdy={setNdy} isOwner={session.isOwner}
                 majelis={majelis} agenda={agenda} loading={loading}
                 prayers={prayers} nextName={nextPrayer.name} remotePrayer={remotePrayer}
-                openMz={(id) => { setSelectedId(id); go("mz"); }}
+                openMz={openMz}
               />
             )}
             {view === "quran" && <QuranView />}
             {view === "sebaran" && (
               <SebaranView majelis={majelis} loading={loading} go={go}
-                openMz={(id) => { setSelectedId(id); go("mz"); }} />
+                openMz={openMz} />
             )}
             {view === "jadwal" && (
               <JadwalView key={jadwalTab} initialTab={jadwalTab} majelis={majelis} agenda={agenda} setAgenda={setAgenda}
                 isOwner={session.isOwner} prayers={prayers} nextName={nextPrayer.name}
                 remotePrayer={remotePrayer} setRemotePrayer={setRemotePrayer}
-                openMz={(id) => { setSelectedId(id); go("mz"); }} />
+                openMz={openMz} />
             )}
             {view === "profil" && (
               <ProfilView session={session} majelis={majelis} setMajelis={setMajelis}
-                openMz={(id) => { setSelectedId(id); go("mz"); }} />
+                openMz={openMz} />
             )}
             {view === "mz" && (
               selected ? (
@@ -1224,8 +1386,43 @@ function SebaranView({ majelis, loading, go, openMz }: {
   majelis: Majelis[]; loading: boolean; go: (v: View) => void; openMz: (id: number) => void;
 }) {
   const [q, setQ] = useState("");
-  const filtered = majelis.filter((m) =>
-    `${m.name} ${m.region}`.toLowerCase().includes(q.trim().toLowerCase()));
+  const [myPoint, setMyPoint] = useState<{ lat: number; lng: number } | null>(null);
+  const [pointInput, setPointInput] = useState("");
+  const [nearMsg, setNearMsg] = useState("");
+  const withDist = majelis.map((m) => ({
+    m,
+    km: myPoint && hasCoords(m)
+      ? distanceKm(myPoint.lat, myPoint.lng, m.latitude!, m.longitude!)
+      : null,
+  }));
+  const filtered = withDist
+    .filter(({ m }) => `${m.name} ${m.region}`.toLowerCase().includes(q.trim().toLowerCase()))
+    .sort((a, b) => (a.km ?? Infinity) - (b.km ?? Infinity));
+  const detectNearest = () => {
+    if (!geolocationAllowedByFrame() || !("geolocation" in navigator)) {
+      setNearMsg("GPS diblokir bingkai Meta AI di sini. Tempel titik koordinat Anda (dari Google Maps: tekan lama titik Anda, salin angkanya) lalu ketuk Urutkan terdekat.");
+      return;
+    }
+    setNearMsg("Mendeteksi lokasi Anda…");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setMyPoint({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        setNearMsg("MZ diurutkan dari yang terdekat dengan lokasi Anda. MZ tanpa titik koordinat tampil paling bawah.");
+      },
+      () => setNearMsg("Izin lokasi tidak diberikan. Tempel titik koordinat Anda secara manual di bawah."),
+      { timeout: 12000, maximumAge: 300000 },
+    );
+  };
+  const applyManualPoint = () => {
+    const parts = pointInput.replace(/;/g, ",").split(",").map((s) => Number(s.trim()));
+    if (parts.length !== 2 || parts.some((n) => !Number.isFinite(n))
+      || Math.abs(parts[0]) > 90 || Math.abs(parts[1]) > 180) {
+      setNearMsg("Format titik: lintang, bujur — contoh -6.4025, 106.7942");
+      return;
+    }
+    setMyPoint({ lat: parts[0], lng: parts[1] });
+    setNearMsg("MZ diurutkan dari yang terdekat dengan titik Anda.");
+  };
   return (
     <div>
       <h1 className="font-display text-[clamp(1.9rem,6vw,3.9rem)] font-bold text-[var(--green)]">Sebaran Majelis Zikir</h1>
@@ -1257,8 +1454,38 @@ function SebaranView({ majelis, loading, go, openMz }: {
       <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-[var(--muted)]">
         MZ yang terdaftar tampil sebagai layar seperti TV masjid: ketuk kartunya untuk
         melihat nama MZ, deskripsinya, jam dan hitung mundur shalat, jadwal wirid,
-        info Jumat, serta running text-nya.
+        info Jumat, serta running text-nya. Tiap MZ juga punya link dashboard sendiri
+        (tautan aplikasi + #/mz/nomor-mz/tv) yang bisa dibuka langsung dan dipasang
+        di TV Android atau layar utama HP — ketuk Dashboard TV pada kartunya.
       </p>
+      <section className="mt-5 rounded-[1.8rem] bg-[var(--surface)] p-5 shadow-sm sm:p-6" aria-label="MZ terdekat">
+        <h2 className="font-display flex items-center gap-2 text-xl font-bold text-[var(--green)]">
+          <Navigation size={20} className="text-[var(--gold)]" /> MZ terdekat dari saya
+        </h2>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap">
+          <button onClick={detectNearest}
+            className="flex items-center justify-center gap-2 rounded-full bg-[var(--green)] px-5 py-3 text-sm font-bold text-white">
+            <LocateFixed size={16} /> Deteksi lokasi saya
+          </button>
+          <label className="flex min-w-0 flex-1 items-center gap-2 rounded-full border border-[var(--line)] bg-white/80 px-4 py-3 sm:max-w-sm">
+            <MapPin size={17} className="shrink-0 text-[var(--muted)]" />
+            <input value={pointInput} onChange={(e) => setPointInput(e.target.value)}
+              placeholder="Atau tempel titik saya: -6.4025, 106.7942"
+              className="w-full min-w-0 bg-transparent text-sm" aria-label="Titik koordinat saya" />
+          </label>
+          <button onClick={applyManualPoint}
+            className="rounded-full bg-[var(--gold-soft)] px-5 py-3 text-sm font-bold text-[var(--green)]">
+            Urutkan terdekat
+          </button>
+          {myPoint && (
+            <button onClick={() => { setMyPoint(null); setNearMsg(""); }}
+              className="rounded-full bg-[var(--cream)] px-5 py-3 text-sm font-bold text-[var(--green)]">
+              Hapus titik saya
+            </button>
+          )}
+        </div>
+        {nearMsg && <p className="mt-3 text-sm font-semibold text-[var(--green)] [overflow-wrap:anywhere]">{nearMsg}</p>}
+      </section>
       <label className="mt-4 flex max-w-md items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface)] px-4 py-3">
         <Search size={18} className="shrink-0 text-[var(--muted)]" />
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Cari nama MZ atau daerah…"
@@ -1268,7 +1495,9 @@ function SebaranView({ majelis, loading, go, openMz }: {
         <p className="mt-6 text-sm text-[var(--muted)]">Memuat daftar MZ…</p>
       ) : filtered.length ? (
         <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {filtered.map((m) => <MajelisCard key={m.id} m={m} onOpen={() => openMz(m.id)} />)}
+          {filtered.map(({ m, km }) => (
+            <MajelisCard key={m.id} m={m} km={km} onOpen={() => openMz(m.id)} />
+          ))}
         </div>
       ) : (
         <p className="mt-6 rounded-3xl bg-[var(--surface)] px-6 py-8 text-center text-sm text-[var(--muted)]">
@@ -1286,22 +1515,48 @@ function SebaranView({ majelis, loading, go, openMz }: {
   );
 }
 
-function MajelisCard({ m, onOpen }: { m: Majelis; onOpen: () => void }) {
+function MajelisCard({ m, km, onOpen }: { m: Majelis; km?: number | null; onOpen: () => void }) {
   return (
-    <button onClick={onOpen} className="rounded-[1.8rem] bg-[var(--surface)] p-6 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md">
-      <span className="flex items-start justify-between gap-2">
-        <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--gold-soft)] text-[var(--green)]"><MoonStar size={20} /></span>
-        {m.mine && <span className="rounded-full bg-[var(--green)] px-2.5 py-1 text-[11px] font-bold text-white">MZ saya</span>}
-      </span>
-      <span className="font-display mt-3 block text-xl font-bold leading-snug text-[var(--green)] [overflow-wrap:anywhere]">{m.name}</span>
-      <span className="mt-1 flex items-center gap-1 text-sm text-[var(--muted)]"><MapPin size={14} />{m.region}</span>
-      <span className="mt-3 flex flex-wrap gap-1.5">
-        {m.wiridDays.map((d) => (
-          <span key={d} className="rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-xs font-bold text-[var(--green)]">{d}</span>
-        ))}
-        {m.wiridTime && <span className="rounded-full bg-[var(--cream)] px-2.5 py-1 text-xs font-bold text-[var(--ink)]">{m.wiridTime}</span>}
-      </span>
-    </button>
+    <article className="overflow-hidden rounded-[1.8rem] bg-[var(--surface)] shadow-sm transition hover:-translate-y-0.5 hover:shadow-md">
+      {m.photoUrl && (
+        <button onClick={onOpen} className="block w-full" aria-label={`Buka mikroweb ${m.name}`}>
+          <img src={m.photoUrl} alt={`Foto profil ${m.name}`} className="h-36 w-full object-cover" />
+        </button>
+      )}
+      <div className="p-6">
+        <span className="flex items-start justify-between gap-2">
+          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--gold-soft)] text-[var(--green)]"><MoonStar size={20} /></span>
+          <span className="flex flex-wrap justify-end gap-1.5">
+            {km !== null && km !== undefined && (
+              <span className="rounded-full bg-[var(--gold-soft)] px-2.5 py-1 text-[11px] font-bold text-[var(--green)]">{fmtDistance(km)}</span>
+            )}
+            {m.mine && <span className="rounded-full bg-[var(--green)] px-2.5 py-1 text-[11px] font-bold text-white">MZ saya</span>}
+          </span>
+        </span>
+        <button onClick={onOpen} className="mt-3 block text-left">
+          <span className="font-display block text-xl font-bold leading-snug text-[var(--green)] [overflow-wrap:anywhere]">{m.name}</span>
+          <span className="mt-1 flex items-center gap-1 text-sm text-[var(--muted)]"><MapPin size={14} />{m.region}</span>
+        </button>
+        <span className="mt-3 flex flex-wrap gap-1.5">
+          {m.wiridDays.map((d) => (
+            <span key={d} className="rounded-full bg-[var(--green-soft)] px-2.5 py-1 text-xs font-bold text-[var(--green)]">{d}</span>
+          ))}
+          {m.wiridTime && <span className="rounded-full bg-[var(--cream)] px-2.5 py-1 text-xs font-bold text-[var(--ink)]">{m.wiridTime}</span>}
+        </span>
+        <span className="mt-4 flex flex-wrap gap-x-4 gap-y-2">
+          <a href={mzTvHash(m.id)}
+            className="flex items-center gap-1.5 text-sm font-bold text-[var(--green2)]">
+            <Tv size={15} /> Dashboard TV
+          </a>
+          {hasCoords(m) && (
+            <a href={directionsUrl(m)} target="_blank" rel="noopener"
+              className="flex items-center gap-1.5 text-sm font-bold text-[var(--green2)]">
+              <Navigation size={15} /> Petunjuk arah
+            </a>
+          )}
+        </span>
+      </div>
+    </article>
   );
 }
 
@@ -1310,13 +1565,46 @@ function MajelisCard({ m, onOpen }: { m: Majelis; onOpen: () => void }) {
    tanggal Masehi & Hijriyah, hitung mundur shalat berikutnya, strip jadwal
    Subuh–Isya lengkap jam iqomah, slide info bergantian (deskripsi MZ, wirid,
    info Jumat, kontak, agenda BKMZ), dan running text di bawah. */
-function MzTvBoard({ m, go, remotePrayer, agenda }: {
+function MzTvBoard({ m, go, remotePrayer, agenda, autoTv = false }: {
   m: Majelis; go: (v: View) => void;
   remotePrayer: PrayerSchedule | null; agenda: Agenda[];
+  /* Dibuka lewat tautan dashboard #/mz/<id>/tv: langsung layar penuh TV */
+  autoTv?: boolean;
 }) {
   const [now, setNow] = useState(new Date());
   const [slide, setSlide] = useState(0);
-  const [tvMode, setTvMode] = useState(false);
+  const [tvMode, setTvMode] = useState(autoTv);
+  const [fsMsg, setFsMsg] = useState("");
+  useEffect(() => { setTvMode(autoTv); }, [autoTv, m.id]);
+  /* Di TV/HP dashboard jangan sampai layar padam sendiri bila browser
+     mengizinkan Wake Lock; bila tidak, diam saja tanpa error. */
+  useEffect(() => {
+    if (!tvMode) return;
+    let lock: { release: () => Promise<void> } | null = null;
+    let cancelled = false;
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (t: "screen") => Promise<{ release: () => Promise<void> }> };
+    };
+    nav.wakeLock?.request("screen")
+      .then((l) => { if (cancelled) void l.release().catch(() => {}); else lock = l; })
+      .catch(() => {});
+    return () => { cancelled = true; void lock?.release().catch(() => {}); };
+  }, [tvMode]);
+  const goFullscreen = () => {
+    setFsMsg("");
+    const el = document.documentElement;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (!el.requestFullscreen) {
+      setFsMsg("Browser ini tidak menyediakan layar penuh. Dashboard tetap tampil memenuhi jendela.");
+      return;
+    }
+    el.requestFullscreen().catch(() =>
+      setFsMsg("Layar penuh ditolak bingkai aplikasi. Buka tautan dashboard ini di browser TV/HP, lalu ketuk Layar penuh lagi."));
+  };
+  const [theme, setTheme] = useState<"hijau" | "gelap" | "terang">("hijau");
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(t);
@@ -1337,9 +1625,27 @@ function MzTvBoard({ m, go, remotePrayer, agenda }: {
     },
     {
       title: "Alamat & Kontak",
-      body: [m.address, m.contact ? `Kontak pengurus: ${m.contact}` : ""].filter(Boolean).join("\n")
+      body: [m.address, m.contact ? `Kontak pengurus: ${m.contact}` : "",
+        hasCoords(m) ? `Titik koordinat: ${m.latitude}, ${m.longitude}` : ""].filter(Boolean).join("\n")
         || m.region,
     },
+    ...(m.pengurus.length
+      ? [{
+          title: "Pengurus MZ",
+          body: m.pengurus.map((p) => `${p.role ? `${p.role}: ` : ""}${p.name}${p.phone ? ` · ${p.phone}` : ""}`).join("\n"),
+        }]
+      : []),
+    ...(m.facilities.length || m.capacityMale || m.capacityFemale
+      ? [{
+          title: "Fasilitas & Kapasitas",
+          body: [
+            m.capacityMale ? `Kapasitas jamaah pria: ${m.capacityMale} orang` : "",
+            m.capacityFemale ? `Kapasitas jamaah wanita: ${m.capacityFemale} orang` : "",
+            m.facilities.length ? m.facilities.join(" · ") : "",
+            m.facilityNote,
+          ].filter(Boolean).join("\n"),
+        }]
+      : []),
     ...(agenda.length
       ? [{
           title: agenda[0].kind === "itikaf" ? "Itikaf BKMZ" : "Pelatihan BKMZ",
@@ -1379,11 +1685,24 @@ function MzTvBoard({ m, go, remotePrayer, agenda }: {
     || `${m.name} · Wirid ${m.wiridDays.join(", ")}${m.wiridTime ? ` ${m.wiridTime}` : ""} · ${m.region}${m.contact ? ` · Kontak pengurus: ${m.contact}` : ""} · BKMZ Jakarta — Yayasan Abdul Khalik Fajduani`;
   const iqomah = m.iqomahMinutes ?? 10;
   const activeSlide = slides[Math.min(slide, slides.length - 1)];
+  /* Fase adzan → iqomah → shalat tenang, seperti TV masjid */
+  const lastPrayer = [...times].reverse().find(
+    (t) => mainNames.includes(t.name) && minsOf(t.time) * 60 <= nowSec);
+  const sinceLast = lastPrayer ? nowSec - minsOf(lastPrayer.time) * 60 : Infinity;
+  const phase = !lastPrayer || iqomah <= 0 ? "normal"
+    : sinceLast < iqomah * 60 ? "iqomah"
+    : sinceLast < (iqomah + 15) * 60 ? "shalat" : "normal";
+  const iqomahLeft = Math.max(0, iqomah * 60 - sinceLast);
+  const iqomahClock = [Math.floor(iqomahLeft / 60), iqomahLeft % 60]
+    .map((n) => String(n).padStart(2, "0")).join(":");
+  const boardBg = theme === "gelap" ? "bg-[#101613]" : theme === "terang" ? "bg-[var(--green2)]" : "bg-[var(--green)]";
 
   const board = (
-    <section className="pattern overflow-hidden rounded-[2rem] bg-[var(--green)] text-white shadow-lg" aria-label={`Layar ${m.name}`}>
+    <section className={`pattern overflow-hidden rounded-[2rem] ${boardBg} text-white shadow-lg`} aria-label={`Layar ${m.name}`}>
       <div className="flex flex-wrap items-start gap-4 p-5 pb-0 sm:p-7 sm:pb-0">
-        <LogoMark light />
+        {m.photoUrl
+          ? <img src={m.photoUrl} alt={`Foto profil ${m.name}`} className="h-20 w-20 shrink-0 rounded-[1.4rem] object-cover sm:h-24 sm:w-24" />
+          : <LogoMark light />}
         <div className="min-w-0 flex-1">
           <p className="text-[11px] font-bold uppercase tracking-widest text-[var(--gold-soft)]">
             Mikroweb Majelis Zikir · BKMZ Jakarta
@@ -1396,33 +1715,69 @@ function MzTvBoard({ m, go, remotePrayer, agenda }: {
         </div>
         <div className="flex shrink-0 flex-col items-end gap-2">
           {tvMode ? (
-            <button onClick={() => setTvMode(false)}
-              className="flex items-center gap-1.5 rounded-full bg-white/15 px-4 py-2 text-sm font-bold text-white">
-              <X size={15} /> Keluar layar TV
-            </button>
+            <>
+              <button onClick={goFullscreen}
+                className="flex items-center gap-1.5 rounded-full bg-[var(--gold-soft)] px-4 py-2 text-sm font-bold text-[var(--green)]">
+                <Tv size={15} /> Layar penuh
+              </button>
+              <a href={mzHash(m.id)}
+                className="flex items-center gap-1.5 rounded-full bg-white/15 px-4 py-2 text-sm font-bold text-white">
+                <X size={15} /> Keluar layar TV
+              </a>
+            </>
           ) : (
-            <button onClick={() => setTvMode(true)}
+            <a href={mzTvHash(m.id)}
               className="flex items-center gap-1.5 rounded-full bg-[var(--gold-soft)] px-4 py-2 text-sm font-bold text-[var(--green)]">
-              <Tv size={15} /> Mode Layar TV
-            </button>
+              <Tv size={15} /> Dashboard TV · {mzTvHash(m.id)}
+            </a>
           )}
           {m.mine && (
             <button onClick={() => go("profil")} className="rounded-full bg-white/15 px-4 py-2 text-sm font-bold text-white">
               Ubah mikroweb saya
             </button>
           )}
+          <span className="flex gap-1.5" aria-label="Tema layar TV">
+            {(["hijau", "gelap", "terang"] as const).map((t) => (
+              <button key={t} onClick={() => setTheme(t)} aria-pressed={theme === t}
+                className={`rounded-full px-3 py-1.5 text-xs font-bold capitalize ${theme === t ? "bg-[var(--gold-soft)] text-[var(--green)]" : "bg-white/15 text-white"}`}>
+                {t}
+              </button>
+            ))}
+          </span>
+          {hasCoords(m) && (
+            <a href={directionsUrl(m)} target="_blank" rel="noopener"
+              className="flex items-center gap-1.5 rounded-full bg-white/15 px-4 py-2 text-sm font-bold text-white">
+              <Navigation size={15} /> Petunjuk arah
+            </a>
+          )}
         </div>
       </div>
 
+      {fsMsg && (
+        <p className="mx-5 mt-4 rounded-2xl bg-white/12 px-4 py-3 text-sm font-semibold text-white sm:mx-7">{fsMsg}</p>
+      )}
       <div className="grid items-stretch gap-4 p-5 sm:p-7 lg:grid-cols-5">
         <div className="rounded-[1.6rem] bg-white/10 p-5 text-center lg:col-span-2">
           <p className="font-display text-[clamp(2.6rem,10vw,4.6rem)] font-bold leading-none tabular-nums">{clock}</p>
           <p className="mt-3 text-sm font-bold text-[var(--gold-soft)]">{masehi}</p>
           {hijriyah && <p className="text-sm text-white/85">{hijriyah}</p>}
-          {next && (
+          {phase === "iqomah" && lastPrayer ? (
             <p className="mx-auto mt-4 max-w-xs rounded-3xl bg-[var(--gold-soft)] px-4 py-3 text-[var(--green)]">
               <span className="block text-[11px] font-bold uppercase tracking-widest">
-                {next.name} pukul {next.time} · lagi
+                Iqomah {lastPrayer.name} · lagi
+              </span>
+              <span className="font-display block text-3xl font-bold tabular-nums">{iqomahClock}</span>
+              <span className="block text-xs font-semibold">Luruskan dan rapatkan shaf</span>
+            </p>
+          ) : phase === "shalat" && lastPrayer ? (
+            <p className="mx-auto mt-4 max-w-xs rounded-3xl bg-white/12 px-4 py-3">
+              <span className="font-display block text-2xl font-bold">Shalat {lastPrayer.name} berlangsung</span>
+              <span className="block text-xs font-semibold text-white/85">Mohon tenang, matikan suara ponsel</span>
+            </p>
+          ) : next && (
+            <p className="mx-auto mt-4 max-w-xs rounded-3xl bg-[var(--gold-soft)] px-4 py-3 text-[var(--green)]">
+              <span className="block text-[11px] font-bold uppercase tracking-widest">
+                Menuju {next.name} pukul {next.time} · lagi
               </span>
               <span className="font-display block text-3xl font-bold tabular-nums">{countdown}</span>
             </p>
@@ -1499,6 +1854,7 @@ function Microweb({ m, back, go, remotePrayer, agenda }: {
       <div className="mt-4">
         <MzTvBoard m={m} go={go} remotePrayer={remotePrayer} agenda={agenda} />
       </div>
+      <div className="mt-5"><DashboardLinkPanel m={m} /></div>
       <div className="mt-5 grid items-start gap-5 lg:grid-cols-5">
         <section className="rounded-[2rem] bg-[var(--surface)] p-6 shadow-sm sm:p-8 lg:col-span-3">
           <h2 className="font-display text-2xl font-bold text-[var(--green)]">Profil majelis</h2>
@@ -1516,6 +1872,61 @@ function Microweb({ m, back, go, remotePrayer, agenda }: {
               <User size={17} className="mt-0.5 shrink-0 text-[var(--gold)]" />
               <span className="[overflow-wrap:anywhere]">Kontak pengurus: {m.contact}</span>
             </p>
+          )}
+          <div className="mt-5 flex flex-wrap gap-2">
+            {hasCoords(m) && (
+              <a href={directionsUrl(m)} target="_blank" rel="noopener"
+                className="flex items-center gap-1.5 rounded-full bg-[var(--green)] px-4 py-2.5 text-sm font-bold text-white">
+                <Navigation size={15} /> Petunjuk arah ({m.latitude}, {m.longitude})
+              </a>
+            )}
+            {m.panoramaUrl && (
+              <a href={m.panoramaUrl} target="_blank" rel="noopener"
+                className="flex items-center gap-1.5 rounded-full bg-[var(--gold-soft)] px-4 py-2.5 text-sm font-bold text-[var(--green)]">
+                <Camera size={15} /> Tur foto 360°
+              </a>
+            )}
+          </div>
+          {m.pengurus.length > 0 && (
+            <>
+              <h3 className="font-display mt-7 text-xl font-bold text-[var(--green)]">Pengurus MZ</h3>
+              <ul className="mt-3 grid gap-2 sm:grid-cols-2">
+                {m.pengurus.map((p, i) => (
+                  <li key={i} className="rounded-2xl bg-[var(--cream)] px-4 py-3">
+                    <span className="block text-sm font-bold [overflow-wrap:anywhere]">{p.name}</span>
+                    <span className="block text-xs text-[var(--muted)] [overflow-wrap:anywhere]">
+                      {[p.role, p.phone].filter(Boolean).join(" · ")}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {(m.facilities.length > 0 || m.capacityMale > 0 || m.capacityFemale > 0) && (
+            <>
+              <h3 className="font-display mt-7 text-xl font-bold text-[var(--green)]">Fasilitas &amp; kapasitas</h3>
+              <div className="mt-3 flex flex-wrap gap-2 text-sm font-bold">
+                {m.capacityMale > 0 && <span className="rounded-full bg-[var(--green-soft)] px-3.5 py-1.5 text-[var(--green)]">Jamaah pria ±{m.capacityMale} orang</span>}
+                {m.capacityFemale > 0 && <span className="rounded-full bg-[var(--green-soft)] px-3.5 py-1.5 text-[var(--green)]">Jamaah wanita ±{m.capacityFemale} orang</span>}
+                {m.facilities.map((f) => (
+                  <span key={f} className="rounded-full bg-[var(--cream)] px-3.5 py-1.5 text-[var(--ink)]">{f}</span>
+                ))}
+              </div>
+              {m.facilityNote && <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-[var(--muted)] [overflow-wrap:anywhere]">{m.facilityNote}</p>}
+            </>
+          )}
+          {m.photos.length > 0 && (
+            <>
+              <h3 className="font-display mt-7 text-xl font-bold text-[var(--green)]">Galeri MZ</h3>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                {m.photos.map((p) => (
+                  <figure key={p.id}>
+                    <img src={p.url} alt={p.caption || `Foto ${m.name}`} className="h-32 w-full rounded-3xl object-cover" />
+                    {p.caption && <figcaption className="mt-1 text-xs text-[var(--muted)] [overflow-wrap:anywhere]">{p.caption}</figcaption>}
+                  </figure>
+                ))}
+              </div>
+            </>
           )}
         </section>
         <section className="rounded-[2rem] bg-[var(--surface)] shadow-sm lg:col-span-2">
@@ -1938,7 +2349,15 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
   const [form, setForm] = useState({
     name: "", region: "", address: "", wiridTime: "", description: "", contact: "",
     iqomahMinutes: 10, runningText: "", jumatInfo: "",
+    coordText: "", capacityMale: 0, capacityFemale: 0,
+    facilityNote: "", panoramaUrl: "",
   });
+  const [pengurus, setPengurus] = useState<{ name: string; role: string; phone: string }[]>([]);
+  const [facilities, setFacilities] = useState<string[]>([]);
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoCaption, setPhotoCaption] = useState("");
+  const [photoAsProfile, setPhotoAsProfile] = useState(true);
+  const [photoBusy, setPhotoBusy] = useState(false);
   const [days, setDays] = useState<string[]>([]);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1953,7 +2372,12 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
         wiridTime: mine.wiridTime, description: mine.description, contact: mine.contact,
         iqomahMinutes: mine.iqomahMinutes ?? 10,
         runningText: mine.runningText ?? "", jumatInfo: mine.jumatInfo ?? "",
+        coordText: hasCoords(mine) ? `${mine.latitude}, ${mine.longitude}` : "",
+        capacityMale: mine.capacityMale ?? 0, capacityFemale: mine.capacityFemale ?? 0,
+        facilityNote: mine.facilityNote ?? "", panoramaUrl: mine.panoramaUrl ?? "",
       });
+      setPengurus(mine.pengurus ?? []);
+      setFacilities(mine.facilities ?? []);
       setDays(mine.wiridDays);
     }
   }, [mine]);
@@ -1965,16 +2389,82 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
     else setDays([...days, d]);
   };
 
+  const parseCoords = (): { latitude: number | null; longitude: number | null } | null => {
+    const text = form.coordText.trim();
+    if (!text) return { latitude: null, longitude: null };
+    const parts = text.replace(/;/g, ",").split(",").map((s) => Number(s.trim()));
+    if (parts.length !== 2 || parts.some((n) => !Number.isFinite(n))
+      || Math.abs(parts[0]) > 90 || Math.abs(parts[1]) > 180) return null;
+    return { latitude: parts[0], longitude: parts[1] };
+  };
+  const grabGpsPoint = () => {
+    if (!geolocationAllowedByFrame() || !("geolocation" in navigator)) {
+      setMsg("GPS diblokir bingkai Meta AI di sini. Di Google Maps, tekan lama titik MZ Anda lalu salin angka koordinatnya ke kolom titik koordinat.");
+      return;
+    }
+    setMsg("Mengambil titik GPS…");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setForm((f) => ({ ...f, coordText: `${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}` }));
+        setMsg("Titik GPS terisi. Periksa lalu simpan.");
+      },
+      () => setMsg("Izin lokasi tidak diberikan. Isi titik koordinat secara manual."),
+      { timeout: 12000, maximumAge: 60000 },
+    );
+  };
+  const replaceMine = (saved: Majelis) => {
+    loadedFor.current = saved.id;
+    setMajelis([...majelis.filter((m) => m.id !== saved.id), saved]
+      .sort((a, b) => a.region.localeCompare(b.region)));
+  };
+  const uploadPhoto = async () => {
+    if (!photoFile) { setMsg("Pilih berkas foto JPG, PNG, atau WebP dulu."); return; }
+    if (photoFile.size > 8 * 1024 * 1024) { setMsg("Foto melebihi batas 8 MB. Kecilkan dulu ukurannya."); return; }
+    const type = photoFile.type;
+    if (type !== "image/jpeg" && type !== "image/png" && type !== "image/webp") {
+      setMsg("Format foto harus JPG, PNG, atau WebP.");
+      return;
+    }
+    setPhotoBusy(true); setMsg("");
+    try {
+      const grant = await client.createPhotoUpload({ size: photoFile.size, contentType: type });
+      const receipt = await uploadBlob(grant, photoFile);
+      const saved = await client.finalizePhotoUpload({
+        receipt, caption: photoCaption.trim(), asProfile: photoAsProfile,
+      });
+      replaceMine(saved);
+      setPhotoFile(null); setPhotoCaption("");
+      setMsg(photoAsProfile ? "Foto profil MZ tersimpan." : "Foto galeri MZ tersimpan.");
+    } catch (e) { setMsg(errMsg(e)); }
+    finally { setPhotoBusy(false); }
+  };
+  const removePhoto = async (photoId: number) => {
+    setPhotoBusy(true); setMsg("");
+    try {
+      replaceMine(await client.deleteMyPhoto({ photoId }));
+      setMsg("Foto dihapus dari galeri MZ.");
+    } catch (e) { setMsg(errMsg(e)); }
+    finally { setPhotoBusy(false); }
+  };
+
   const save = async () => {
+    const coords = parseCoords();
+    if (!coords) {
+      setMsg("Titik koordinat tidak terbaca. Formatnya: lintang, bujur — contoh -6.4025, 106.7942 (atau kosongkan).");
+      return;
+    }
     setBusy(true); setMsg("");
     try {
+      const { coordText: _coordText, ...rest } = form;
       const saved = await client.saveMyMajelis({
-        ...form,
+        ...rest, ...coords,
+        pengurus: pengurus.filter((p) => p.name.trim()),
+        facilities,
         wiridDays: DAYS.filter((d) => days.includes(d)) as typeof DAYS[number][],
       });
       loadedFor.current = saved.id;
       setMajelis([...majelis.filter((m) => m.id !== saved.id), saved].sort((a, b) => a.region.localeCompare(b.region)));
-      setMsg("Mikroweb MZ Anda tersimpan dan kini tampil di Sebaran MZ & Jadwal Wirid.");
+      setMsg(`Mikroweb MZ Anda tersimpan dan kini tampil di Sebaran MZ & Jadwal Wirid. Link dashboard TV Anda: tautan aplikasi BKMZ + ${mzTvHash(saved.id)} — panelnya ada di atas formulir ini.`);
     } catch (e) { setMsg(errMsg(e)); }
     finally { setBusy(false); }
   };
@@ -1988,7 +2478,10 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
       setForm({
         name: "", region: "", address: "", wiridTime: "", description: "", contact: "",
         iqomahMinutes: 10, runningText: "", jumatInfo: "",
+        coordText: "", capacityMale: 0, capacityFemale: 0,
+        facilityNote: "", panoramaUrl: "",
       });
+      setPengurus([]); setFacilities([]);
       setDays([]); setConfirmDelete(false);
       setMsg("Mikroweb MZ Anda sudah dihapus.");
     } catch (e) { setMsg(errMsg(e)); }
@@ -2047,7 +2540,10 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
           </h2>
           <p className="mt-1.5 text-sm leading-relaxed text-[var(--muted)]">
             Satu akun untuk satu MZ. Isinya tampil untuk semua jamaah di Sebaran MZ dan Jadwal Wirid.
+            Setelah terdaftar, MZ Anda otomatis mendapat link dashboard TV sendiri untuk
+            dibuka dan dipasang di TV Android atau layar utama HP.
           </p>
+          {mine && <div className="mt-5"><DashboardLinkPanel m={mine} /></div>}
           <div className="mt-6 space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div><label className={labelCls}>Nama Majelis Zikir *</label>
@@ -2060,6 +2556,74 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
             <div><label className={labelCls}>Alamat majelis</label>
               <input className={inputCls} value={form.address} maxLength={300} placeholder="Jalan, RT/RW, kelurahan, kecamatan"
                 onChange={(e) => setForm({ ...form, address: e.target.value })} /></div>
+            <div>
+              <label className={labelCls}>Titik koordinat MZ (untuk petunjuk arah &amp; MZ terdekat)</label>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input className={inputCls} value={form.coordText} maxLength={60}
+                  placeholder="-6.4025, 106.7942"
+                  onChange={(e) => setForm({ ...form, coordText: e.target.value })} />
+                <button type="button" onClick={grabGpsPoint}
+                  className="flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--green-soft)] px-4 py-3 text-sm font-bold text-[var(--green)]">
+                  <LocateFixed size={16} /> Ambil GPS saya
+                </button>
+              </div>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
+                Cara manual: di Google Maps tekan lama titik MZ, angka koordinat muncul — salin ke sini.
+              </p>
+            </div>
+            <div>
+              <span className={labelCls}>Pengurus MZ (boleh beberapa orang)</span>
+              <div className="space-y-2">
+                {pengurus.map((p, i) => (
+                  <div key={i} className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
+                    <input className={inputCls} value={p.name} maxLength={80} placeholder="Nama pengurus"
+                      aria-label={`Nama pengurus ${i + 1}`}
+                      onChange={(e) => setPengurus(pengurus.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
+                    <input className={inputCls} value={p.role} maxLength={60} placeholder="Jabatan (Ketua, Sekretaris…)"
+                      aria-label={`Jabatan pengurus ${i + 1}`}
+                      onChange={(e) => setPengurus(pengurus.map((x, j) => j === i ? { ...x, role: e.target.value } : x))} />
+                    <input className={inputCls} value={p.phone} maxLength={40} placeholder="Kontak / WA"
+                      aria-label={`Kontak pengurus ${i + 1}`}
+                      onChange={(e) => setPengurus(pengurus.map((x, j) => j === i ? { ...x, phone: e.target.value } : x))} />
+                    <button type="button" aria-label={`Hapus pengurus ${i + 1}`}
+                      onClick={() => setPengurus(pengurus.filter((_, j) => j !== i))}
+                      className="grid h-11 w-11 place-items-center self-center rounded-full bg-red-50 text-red-700">
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              {pengurus.length < 12 && (
+                <button type="button" onClick={() => setPengurus([...pengurus, { name: "", role: "", phone: "" }])}
+                  className="mt-2 flex items-center gap-1.5 rounded-full bg-[var(--cream)] px-4 py-2.5 text-sm font-bold text-[var(--green)]">
+                  <Plus size={15} /> Tambah pengurus
+                </button>
+              )}
+            </div>
+            <div className="rounded-3xl bg-[var(--cream)] p-5">
+              <p className="font-bold text-[var(--green)]">Fasilitas &amp; kapasitas MZ</p>
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                <div><label className={labelCls}>Kapasitas jamaah pria (orang)</label>
+                  <input className={inputCls} type="number" min={0} max={100000} value={form.capacityMale}
+                    onChange={(e) => setForm({ ...form, capacityMale: Math.max(0, Number(e.target.value) || 0) })} /></div>
+                <div><label className={labelCls}>Kapasitas jamaah wanita (orang)</label>
+                  <input className={inputCls} type="number" min={0} max={100000} value={form.capacityFemale}
+                    onChange={(e) => setForm({ ...form, capacityFemale: Math.max(0, Number(e.target.value) || 0) })} /></div>
+              </div>
+              <div className="mt-4 flex flex-wrap gap-2">
+                {FACILITY_OPTIONS.map((f) => (
+                  <button key={f} type="button" aria-pressed={facilities.includes(f)}
+                    onClick={() => setFacilities(facilities.includes(f) ? facilities.filter((x) => x !== f) : [...facilities, f])}
+                    className={`flex items-center gap-1.5 rounded-full px-3.5 py-2 text-sm font-bold ${facilities.includes(f) ? "bg-[var(--green)] text-white" : "bg-white text-[var(--ink)]"}`}>
+                    {facilities.includes(f) && <Check size={14} />}{f}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-4"><label className={labelCls}>Keterangan fasilitas lain</label>
+                <textarea className={inputCls} rows={2} value={form.facilityNote} maxLength={500}
+                  placeholder="Misalnya: ruang ganti di samping dapur, wudlu wanita terpisah di belakang…"
+                  onChange={(e) => setForm({ ...form, facilityNote: e.target.value })} /></div>
+            </div>
             <div>
               <span className={labelCls}>Hari wirid * (1–3 kali seminggu)</span>
               <div className="flex flex-wrap gap-2">
@@ -2111,6 +2675,70 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
                 <textarea className={inputCls} rows={2} value={form.runningText} maxLength={500}
                   placeholder="Kosongkan untuk teks otomatis dari nama MZ, jadwal wirid, dan kontak. Contoh: Infaq pembangunan… · Kajian Sabtu ba'da Subuh…"
                   onChange={(e) => setForm({ ...form, runningText: e.target.value })} /></div>
+            </div>
+            <div className="rounded-3xl bg-[var(--cream)] p-5">
+              <p className="flex items-center gap-2 font-bold text-[var(--green)]">
+                <Camera size={18} className="text-[var(--gold)]" /> Foto profil &amp; galeri MZ
+              </p>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--muted)]">
+                Unggah foto JPG/PNG/WebP (maks 8 MB, galeri maks 12 foto). Foto tersimpan di
+                penyimpanan aplikasi ini dan tampil di kartu, mikroweb, dan layar TV MZ.
+                Rencana API Google Apps Script + Google Drive belum terhubung, jadi untuk
+                sekarang foto tidak dikirim ke Drive.
+              </p>
+              {mine ? (
+                <>
+                  {mine.photos.length > 0 && (
+                    <div className="mt-4 grid grid-cols-3 gap-2 sm:grid-cols-4">
+                      {mine.photos.map((p) => (
+                        <figure key={p.id} className="relative">
+                          <img src={p.url} alt={p.caption || `Foto ${mine.name}`} className="h-20 w-full rounded-2xl object-cover" />
+                          <button type="button" disabled={photoBusy} aria-label="Hapus foto ini"
+                            onClick={() => void removePhoto(p.id)}
+                            className="absolute right-1.5 top-1.5 grid h-7 w-7 place-items-center rounded-full bg-white/90 text-red-700">
+                            <Trash2 size={13} />
+                          </button>
+                        </figure>
+                      ))}
+                    </div>
+                  )}
+                  <label className={`${labelCls} mt-4`}>Pilih berkas foto</label>
+                  <input type="file" accept="image/jpeg,image/png,image/webp"
+                    className="w-full rounded-2xl border border-[var(--line)] bg-white/80 px-4 py-3 text-sm"
+                    aria-label="Pilih berkas foto MZ"
+                    onChange={(e) => setPhotoFile(e.target.files?.[0] ?? null)} />
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <div><label className={labelCls}>Keterangan foto</label>
+                      <input className={inputCls} value={photoCaption} maxLength={160}
+                        placeholder="Tampak depan majelis"
+                        onChange={(e) => setPhotoCaption(e.target.value)} /></div>
+                    <label className="flex items-end gap-2 pb-3 text-sm font-bold text-[var(--ink)]">
+                      <input type="checkbox" checked={photoAsProfile}
+                        onChange={(e) => setPhotoAsProfile(e.target.checked)}
+                        className="h-5 w-5 accent-[var(--green)]" />
+                      Jadikan foto profil MZ
+                    </label>
+                  </div>
+                  <button type="button" disabled={photoBusy || !photoFile} onClick={() => void uploadPhoto()}
+                    className="mt-2 rounded-full bg-[var(--green)] px-5 py-3 text-sm font-bold text-white disabled:opacity-40">
+                    {photoBusy ? "Mengunggah…" : "Unggah foto"}
+                  </button>
+                </>
+              ) : (
+                <p className="mt-3 rounded-2xl bg-white/70 px-4 py-3 text-sm font-semibold text-[var(--ink)]">
+                  Terbitkan dulu mikroweb MZ di bawah, setelah itu tombol unggah foto muncul di sini.
+                </p>
+              )}
+              <div className="mt-5">
+                <label className={labelCls}>Tautan tur foto 360° (opsional)</label>
+                <input className={inputCls} value={form.panoramaUrl} maxLength={500}
+                  placeholder="https://… tautan panorama / Street View MZ"
+                  onChange={(e) => setForm({ ...form, panoramaUrl: e.target.value })} />
+                <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
+                  Bingkai aplikasi ini tidak mengizinkan iframe tertanam, jadi tur 360° dibuka
+                  sebagai tautan di tab baru dari mikroweb MZ.
+                </p>
+              </div>
             </div>
             {msg && <p className="rounded-2xl bg-[var(--green-soft)] px-4 py-3 text-sm font-semibold text-[var(--green)] [overflow-wrap:anywhere]">{msg}</p>}
             <button disabled={busy || !valid} onClick={() => void save()}
