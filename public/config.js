@@ -3,8 +3,8 @@
    Kosong semua = data hanya tersimpan di browser masing-masing. */
 window.BKMZ_CONFIG = {
   // Google Apps Script: URL Web App berakhiran /exec (lihat gas/Code.gs)
-  GAS_URL: "https://script.google.com/macros/s/AKfycbyuOMCHnZ4wAPuliiVHsLfeZLfw_WC_b0BaiYjBmjtFOZ_-zO_XOK-Zm276u2CzR5FsRg/exec",
-  GAS_ADMIN_TOKEN: "micro-mz",
+  GAS_URL: "",
+  GAS_ADMIN_TOKEN: "",
   // Supabase: Settings -> API (lihat supabase/schema.sql)
   SUPABASE_URL: "",
   SUPABASE_ANON_KEY: ""

@@ -1,5 +1,6 @@
 
-export type Pengurus = { name: string; role: string; phone: string };
+export type Pengurus = { name: string; role: string; phone: string; photoUrl: string | null };
+export type Sebaran = { id: number; place: string; note: string };
 export type MajelisPhoto = { id: number; caption: string; url: string };
 export type Majelis = {
   id: number; name: string; region: string; address: string;

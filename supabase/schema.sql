@@ -41,3 +41,9 @@ create policy "bkmz foto baca" on storage.objects for select using (bucket_id='m
 create policy "bkmz foto unggah" on storage.objects for insert with check (bucket_id='mz-photos');
 create policy "bkmz foto ubah" on storage.objects for update using (bucket_id='mz-photos');
 create policy "bkmz foto hapus" on storage.objects for delete using (bucket_id='mz-photos');
+
+create table if not exists sebaran (
+  id bigint generated always as identity primary key,
+  place text not null, note text default '');
+alter table sebaran enable row level security;
+create policy "bkmz sebaran semua" on sebaran for all using (true) with check (true);

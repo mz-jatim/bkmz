@@ -92,8 +92,8 @@ export const client={
    else save("bkmz_majelis",load<Majelis[]>("bkmz_majelis",[]).filter(m=>!m.mine));
    return{ok:true};},
  async createPhotoUpload(_i:{size:number;contentType:string}){return{local:true}},
- async finalizePhotoUpload({receipt,caption,asProfile}:{receipt:string;caption:string;asProfile:boolean}):Promise<Majelis>{
-   if(GAS)return toMajelis(asRec(await gas("uploadPhoto",{ownerKey:ownerKey(),dataUrl:receipt,caption,asProfile})));
+ async finalizePhotoUpload({receipt,caption,asProfile,purpose,pengurusName}:{receipt:string;caption:string;asProfile:boolean;purpose?:string;pengurusName?:string}):Promise<Majelis>{
+   if(GAS)return toMajelis(asRec(await gas("uploadPhoto",{ownerKey:ownerKey(),dataUrl:receipt,caption,asProfile,purpose:purpose??"",pengurusName:pengurusName??""})));
    if(SB&&SBK){
      const mine=(await client.listMajelis()).find(m=>m.mine);
      if(!mine)throw err("Simpan profil MZ dulu sebelum upload foto.");
@@ -104,11 +104,13 @@ export const client={
        headers:{apikey:SBK,Authorization:`Bearer ${SBK}`,"Content-Type":blob.type},body:blob});
      if(!up.ok)throw err("Upload foto ke Supabase Storage gagal. Periksa bucket mz-photos.");
      const url=`${SB}/storage/v1/object/public/mz-photos/${path}`;
-     const photos=[...mine.photos,{id:Date.now(),caption,url}];
+     const photos=purpose==="pengurus"?mine.photos:[...mine.photos,{id:Date.now(),caption,url}];
+     const pengurus=purpose==="pengurus"?mine.pengurus.map(x=>x.name===pengurusName?{...x,photoUrl:url}:x):mine.pengurus;
      const rows=await sb<Rec[]>(`majelis?owner_key=eq.${encodeURIComponent(ownerKey())}`,{method:"PATCH",
-       body:JSON.stringify({photos,...(asProfile?{photo_url:url}:{})})});
+       body:JSON.stringify({photos,pengurus,...(asProfile?{photo_url:url}:{})})});
      return toMajelis(rows[0]);}
    const mine=myLocal();if(!mine)throw err("Simpan profil MZ dulu sebelum upload foto.");
+   if(purpose==="pengurus")return saveLocalMine({...mine,pengurus:mine.pengurus.map(x=>x.name===pengurusName?{...x,photoUrl:receipt}:x)});
    const photos=[...mine.photos,{id:Date.now(),caption,url:receipt}];
    return saveLocalMine({...mine,photos,photoUrl:asProfile?receipt:mine.photoUrl});},
  async deleteMyPhoto({photoId}:{photoId:number}):Promise<Majelis>{
@@ -121,6 +123,23 @@ export const client={
    if(SB&&SBK){const rows=await sb<Rec[]>(`majelis?owner_key=eq.${encodeURIComponent(ownerKey())}`,
      {method:"PATCH",body:JSON.stringify({photos,photo_url:photoUrl})});return toMajelis(rows[0]);}
    return saveLocalMine({...mine,photos,photoUrl});},
+ async listSebaran():Promise<Sebaran[]>{
+   if(GAS)return asArr(await gas("listSebaran")).map(v=>{const r=asRec(v);return{id:num(r.id),place:str(r.place),note:str(r.note)}});
+   if(SB&&SBK)return(await sb<Rec[]>("sebaran?select=*&order=id.asc")).map(r=>({id:num(r.id),place:str(r.place),note:str(r.note)}));
+   return load<Sebaran[]>("bkmz_sebaran",[]);},
+ async saveSebaran(row:{id:number|null;place:string;note:string}):Promise<Sebaran>{
+   if(GAS){const r=asRec(await gas("saveSebaran",{row}));return{id:num(r.id),place:str(r.place),note:str(r.note)}}
+   if(SB&&SBK){const rows=row.id?await sb<Rec[]>(`sebaran?id=eq.${row.id}`,{method:"PATCH",body:JSON.stringify({place:row.place,note:row.note})})
+     :await sb<Rec[]>("sebaran",{method:"POST",body:JSON.stringify({place:row.place,note:row.note})});
+     return{id:num(rows[0].id),place:str(rows[0].place),note:str(rows[0].note)}}
+   const l=load<Sebaran[]>("bkmz_sebaran",[]);
+   const saved={id:row.id??Date.now(),place:row.place,note:row.note};
+   save("bkmz_sebaran",row.id?l.map(x=>x.id===row.id?saved:x):[...l,saved]);return saved;},
+ async deleteSebaran({id}:{id:number}){
+   if(GAS)await gas("deleteSebaran",{id});
+   else if(SB&&SBK)await sb(`sebaran?id=eq.${id}`,{method:"DELETE"});
+   else save("bkmz_sebaran",load<Sebaran[]>("bkmz_sebaran",[]).filter(x=>x.id!==id));
+   return{ok:true};},
  async listAgenda():Promise<Agenda[]>{
    if(GAS)return asArr(await gas("listAgenda")).map(v=>{const r=asRec(v);return{id:num(r.id),kind:str(r.kind)==="pelatihan"?"pelatihan":"itikaf",title:str(r.title),date:str(r.date),time:str(r.time),place:str(r.place),description:str(r.description)}});
    if(SB&&SBK)return(await sb<Rec[]>("agenda?select=*&order=id.desc")).map(r=>({id:num(r.id),kind:str(r.kind)==="pelatihan"?"pelatihan":"itikaf",title:str(r.title),date:str(r.date),time:str(r.time),place:str(r.place),description:str(r.description)}));

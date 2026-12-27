@@ -8,7 +8,7 @@ import {
 import { client, SdkRequestError, uploadBlob } from "./client";
 import {
   api, type Agenda, type Doa, type Majelis, type Ndy,
-  type PrayerSchedule, type Session, type SuratDetail, type SuratMeta, type TafsirItem,
+  type PrayerSchedule, type Sebaran, type Session, type SuratDetail, type SuratMeta, type TafsirItem,
 } from "./api";
 import mosqueImg from "./assets/masjid_popout.png";
 import quranImg from "./assets/quran_popout.png";
@@ -47,6 +47,14 @@ const fmtMins = (mins: number) => {
 const hasCoords = (m: Majelis) => m.latitude !== null && m.longitude !== null;
 const directionsUrl = (m: Majelis) =>
   `https://www.google.com/maps/dir/?api=1&destination=${m.latitude},${m.longitude}`;
+/* Foto lama dari Spreadsheet/Drive (API GAS): tautan berbagi Drive
+   (…/file/d/ID/view atau …/open?id=ID) diubah ke bentuk thumbnail yang
+   sama seperti yang dibuat uploadPhoto di Code.gs, supaya bisa tampil
+   sebagai gambar. URL foto unggahan aplikasi ini diteruskan apa adanya. */
+const drivePhotoUrl = (url: string): string => {
+  const id = url.match(/drive\.google\.com\/(?:file\/d\/|open\?id=|thumbnail\?id=)([\w-]+)/)?.[1];
+  return id ? "https://drive.google.com/thumbnail?id=" + id + "&sz=w1200" : url;
+};
 function distanceKm(aLat: number, aLng: number, bLat: number, bLng: number) {
   const R = 6371, dLat = ((bLat - aLat) * Math.PI) / 180, dLng = ((bLng - aLng) * Math.PI) / 180;
   const s = Math.sin(dLat / 2) ** 2
@@ -224,7 +232,7 @@ function LogoMark({ size = "md", light = false }: { size?: "md" | "lg"; light?: 
     <img
       src={logoImg}
       alt="Logo Yayasan Abdul Khalik Fajduani"
-      className={`shrink-0 object-contain ${size === "lg" ? "h-40 w-40 sm:h-48 sm:w-48" : "h-12 w-12 lg:h-16 lg:w-16"}`}
+      className={`shrink-0 object-contain ${size === "lg" ? "h-36 w-36 sm:h-48 sm:w-48" : "h-10 w-10 sm:h-12 sm:w-12 lg:h-16 lg:w-16"}`}
     />
   );
   /* Di atas latar hijau, logo biru ditaruh di bidang putih agar tetap terbaca utuh */
@@ -334,6 +342,13 @@ function DashboardLinkPanel({ m }: { m: Majelis }) {
         dan nomor {m.id} tidak berubah walau nama MZ diganti. Mikroweb-nya:{" "}
         <span className="font-mono font-bold text-[var(--green)]">{mzHash(m.id)}</span>
       </p>
+      <p className="mt-3 rounded-2xl bg-white/80 px-4 py-3 text-sm leading-relaxed text-[var(--ink)]">
+        <b>Bukan aplikasi Play Store.</b> Dashboard TV MZ ini bukan aplikasi
+        &ldquo;MZ TV&rdquo; dari MZ NET di Google Play — aplikasi itu milik pihak lain dan
+        memang tertulis &ldquo;tidak tersedia di negara Anda&rdquo;, jadi jangan diinstal.
+        Layar TV MZ BKMZ cukup dibuka dari tautan di atas lewat browser TV/HP,
+        tanpa instal apa pun dari Play Store.
+      </p>
       <div className="mt-4 flex flex-wrap gap-2">
         <a href={mzTvHash(m.id)}
           className="flex items-center gap-1.5 rounded-full bg-[var(--green)] px-5 py-3 text-sm font-bold text-white">
@@ -386,6 +401,7 @@ export default function App() {
   const [view, setView] = useState<View>(() => parseRoute().view);
   const [session, setSession] = useState<Session>({ signedIn: false, isOwner: false });
   const [majelis, setMajelis] = useState<Majelis[]>([]);
+  const [sebaran, setSebaran] = useState<Sebaran[]>([]);
   const [agenda, setAgenda] = useState<Agenda[]>([]);
   const [ndy, setNdy] = useState<Ndy[]>([]);
   const [loading, setLoading] = useState(true);
@@ -398,10 +414,11 @@ export default function App() {
   const load = useCallback(async () => {
     setLoading(true); setLoadError("");
     try {
-      const [s, m, a, n] = await Promise.all([
+      const [s, m, a, n, sb] = await Promise.all([
         client.getSession(), client.listMajelis(), client.listAgenda(), client.listNdy(),
+        client.listSebaran().catch(() => [] as Sebaran[]),
       ]);
-      setSession(s); setMajelis(m); setAgenda(a); setNdy(n);
+      setSession(s); setMajelis(m); setAgenda(a); setNdy(n); setSebaran(sb);
     } catch (e) { setLoadError(errMsg(e)); }
     finally { setLoading(false); }
   }, []);
@@ -415,6 +432,67 @@ export default function App() {
     const t = setInterval(() => setNow(new Date()), 30000);
     return () => clearInterval(t);
   }, []);
+
+  /* Pemutar murotal tinggal di App, bukan di halaman Al-Qur'an, jadi
+     pindah halaman (Beranda, Jadwal, dst.) tidak mematikan murotal. */
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [nowPlaying, setNowPlaying] = useState<{ src: string; title: string } | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [audioPos, setAudioPos] = useState(0);
+  const [audioDur, setAudioDur] = useState(0);
+  const [audioError, setAudioError] = useState("");
+  const playAudio = useCallback((src: string, title: string) => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (nowPlaying?.src === src) {
+      if (el.paused) void el.play().catch(() => setAudioError("Murotal tidak dapat diputar di sini."));
+      else el.pause();
+      return;
+    }
+    setAudioError("");
+    setNowPlaying({ src, title });
+    el.src = src;
+    void el.play().catch(() => {
+      setIsPlaying(false);
+      setAudioError("Murotal tidak dapat diputar di sini. Buka sumbernya di EQuran.id.");
+    });
+  }, [nowPlaying]);
+  const stopAudio = useCallback(() => {
+    const el = audioRef.current;
+    if (el) { el.pause(); el.removeAttribute("src"); el.load(); }
+    setNowPlaying(null); setIsPlaying(false); setAudioPos(0); setAudioDur(0);
+  }, []);
+  const fmtClock = (s: number) =>
+    Number.isFinite(s) && s > 0
+      ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "0:00";
+
+  /* Pertama dibuka: deteksi lokasi agar jadwal shalat mengikuti daerah
+     pengguna, bukan selalu perkiraan Depok/Jakarta. GPS hanya dicoba bila
+     bingkai mengizinkan; bila diblokir, dipakai titik MZ milik pengguna
+     sendiri bila ada, dan pencarian kota tetap tersedia di menu Jadwal. */
+  const autoLocated = useRef(false);
+  useEffect(() => {
+    if (autoLocated.current || loading) return;
+    autoLocated.current = true;
+    const applyCoords = (lat: number, lng: number) => {
+      client.getPrayerByCoords({ lat, lng, date: todayLocal() })
+        .then((s) => setRemotePrayer((cur) => cur ?? s))
+        .catch(() => {});
+    };
+    if (geolocationAllowedByFrame() && "geolocation" in navigator) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => applyCoords(pos.coords.latitude, pos.coords.longitude),
+        () => {
+          const mine = majelis.find((m) => m.mine && hasCoords(m));
+          if (mine) applyCoords(mine.latitude!, mine.longitude!);
+        },
+        { timeout: 10000, maximumAge: 600000 },
+      );
+    } else {
+      const mine = majelis.find((m) => m.mine && hasCoords(m));
+      if (mine) applyCoords(mine.latitude!, mine.longitude!);
+    }
+  }, [loading, majelis]);
 
   /* Navigasi lewat hash agar tiap halaman — terutama dashboard TV tiap MZ —
      punya tautan sendiri yang bisa dibuka langsung dan dipasang di TV/HP. */
@@ -495,12 +573,12 @@ export default function App() {
             className="sticky z-30 border-b border-[var(--line)] bg-[var(--cream)]/95 backdrop-blur"
             style={{ top: "var(--safe-area-inset-top)" }}
           >
-            <div className="mx-auto flex w-full max-w-[92rem] flex-wrap items-center gap-x-5 gap-y-2 px-4 py-3 sm:px-6 lg:gap-x-8 lg:px-10 lg:py-4">
-              <button onClick={() => go("intro")} className="flex items-center gap-2.5 text-left">
+            <div className="mx-auto flex w-full max-w-[120rem] flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5 sm:px-6 lg:gap-x-8 lg:px-10 lg:py-4">
+              <button onClick={() => go("intro")} className="flex min-w-0 items-center gap-2.5 text-left">
                 <LogoMark />
-                <span>
-                  <span className="font-display block text-xl font-bold leading-none text-[var(--green)] lg:text-[1.7rem]">BKMZ Jakarta</span>
-                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)] lg:mt-1 lg:text-xs">Yayasan Abdul Khalik Fajduani</span>
+                <span className="min-w-0">
+                  <span className="font-display block truncate text-lg font-bold leading-none text-[var(--green)] sm:text-xl lg:text-[1.7rem]">BKMZ Jakarta</span>
+                  <span className="block truncate text-[10px] font-semibold uppercase tracking-wide text-[var(--muted)] sm:text-[11px] lg:mt-1 lg:text-xs">Yayasan Abdul Khalik Fajduani</span>
                 </span>
               </button>
               <nav className="ml-auto hidden items-center gap-1 lg:flex" aria-label="Menu utama">
@@ -518,13 +596,13 @@ export default function App() {
                   </button>
                 ))}
               </nav>
-              <span className="ml-auto rounded-full bg-[var(--gold-soft)] px-3 py-1.5 text-xs font-bold text-[var(--green)] lg:ml-0 lg:px-4 lg:py-2 lg:text-sm">
+              <span className="ml-auto shrink-0 rounded-full bg-[var(--gold-soft)] px-2.5 py-1 text-[11px] font-bold text-[var(--green)] sm:px-3 sm:py-1.5 sm:text-xs lg:ml-0 lg:px-4 lg:py-2 lg:text-sm">
                 {nextPrayer.name} {nextPrayer.label}
               </span>
             </div>
           </header>
 
-          <main className="mx-auto w-full max-w-[92rem] px-4 pb-28 pt-5 sm:px-6 lg:px-10 lg:pb-14 lg:pt-9">
+          <main className="mx-auto w-full max-w-[120rem] px-4 pb-28 pt-5 sm:px-6 lg:px-10 lg:pb-14 lg:pt-9 2xl:px-14">
             {loadError && (
               <div className="mb-5 flex flex-wrap items-center gap-3 rounded-3xl border border-red-200 bg-red-50 px-5 py-4 text-sm text-red-800">
                 <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{loadError}</span>
@@ -539,10 +617,14 @@ export default function App() {
                 openMz={openMz}
               />
             )}
-            {view === "quran" && <QuranView />}
+            {view === "quran" && (
+              <QuranView playAudio={playAudio} nowPlayingSrc={nowPlaying?.src ?? ""}
+                isPlaying={isPlaying} audioError={audioError} />
+            )}
             {view === "sebaran" && (
               <SebaranView majelis={majelis} loading={loading} go={go}
-                openMz={openMz} />
+                openMz={openMz} sebaran={sebaran} setSebaran={setSebaran}
+                isOwner={session.isOwner} />
             )}
             {view === "jadwal" && (
               <JadwalView key={jadwalTab} initialTab={jadwalTab} majelis={majelis} agenda={agenda} setAgenda={setAgenda}
@@ -601,6 +683,56 @@ export default function App() {
           </nav>
         </>
       )}
+
+      {/* Murotal: elemen audio tunggal di tingkat App — tetap bunyi
+          walau pindah halaman, berhenti hanya bila dijeda/ditutup. */}
+      <audio
+        ref={audioRef}
+        preload="none"
+        className="hidden"
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onEnded={() => { setIsPlaying(false); setAudioPos(0); }}
+        onTimeUpdate={(e) => setAudioPos(e.currentTarget.currentTime)}
+        onLoadedMetadata={(e) => setAudioDur(e.currentTarget.duration)}
+        onError={() => {
+          if (nowPlaying) setAudioError("Murotal tidak dapat diputar di sini. Buka sumbernya di EQuran.id.");
+          setIsPlaying(false);
+        }}
+      />
+      {nowPlaying && view !== "tv" && (
+        <div className="fixed inset-x-3 bottom-[5.5rem] z-40 rounded-[1.6rem] bg-[var(--green)] p-4 text-white shadow-2xl sm:left-auto sm:right-5 sm:w-96 lg:bottom-6"
+          role="region" aria-label="Pemutar murotal">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => playAudio(nowPlaying.src, nowPlaying.title)}
+              aria-label={isPlaying ? "Jeda murotal" : "Putar murotal"}
+              className="grid h-12 w-12 shrink-0 place-items-center rounded-full bg-[var(--gold-soft)] text-[var(--green)]">
+              {isPlaying ? <Pause size={20} /> : <Play size={20} />}
+            </button>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-bold">{nowPlaying.title}</p>
+              <p className="text-xs text-white/80">
+                {audioError || `${fmtClock(audioPos)} / ${fmtClock(audioDur)} · tetap bunyi saat pindah halaman`}
+              </p>
+            </div>
+            <button onClick={stopAudio} aria-label="Tutup pemutar murotal"
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-white/15">
+              <X size={16} />
+            </button>
+          </div>
+          <input
+            type="range" min={0} max={audioDur || 0} step={1} value={Math.min(audioPos, audioDur || 0)}
+            aria-label="Posisi murotal"
+            onChange={(e) => {
+              const t = Number(e.target.value);
+              if (audioRef.current) audioRef.current.currentTime = t;
+              setAudioPos(t);
+            }}
+            className="mt-3 w-full accent-[var(--gold-soft)]"
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -608,7 +740,7 @@ export default function App() {
 /* ================= INTRO ================= */
 function Intro({ onStart, onPrayer }: { onStart: () => void; onPrayer: () => void }) {
   return (
-    <section className="pattern relative mx-auto flex min-h-[calc(100dvh-var(--safe-area-inset-top))] w-full max-w-[92rem] flex-col items-center px-4 pb-10 pt-4 text-center sm:px-6 lg:px-10">
+    <section className="pattern relative mx-auto flex min-h-[calc(100dvh-var(--safe-area-inset-top))] w-full max-w-[120rem] flex-col items-center px-4 pb-10 pt-4 text-center sm:px-6 lg:px-10">
       <LogoMark size="lg" />
       <p className="mt-3 text-xs font-bold uppercase tracking-[0.22em] text-[var(--gold)]">
         Yayasan Abdul Khalik Fajduani
@@ -925,7 +1057,10 @@ function EquranCard() {
   );
 }
 
-function QuranView() {
+function QuranView({ playAudio, nowPlayingSrc, isPlaying, audioError }: {
+  playAudio: (src: string, title: string) => void;
+  nowPlayingSrc: string; isPlaying: boolean; audioError: string;
+}) {
   const [tab, setTab] = useState<"quran" | "doa">("quran");
   const [surahIdx, setSurahIdx] = useState(0);
   const [openDoa, setOpenDoa] = useState<number | null>(0);
@@ -939,13 +1074,11 @@ function QuranView() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [qari, setQari] = useState("05");
-  const [playingKey, setPlayingKey] = useState("");
   const [audioMsg, setAudioMsg] = useState("");
   const [tafsir, setTafsir] = useState<TafsirItem[]>([]);
   const [tafsirLoading, setTafsirLoading] = useState(false);
   const [openTafsir, setOpenTafsir] = useState<number | null>(null);
   const [showDesc, setShowDesc] = useState(false);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
   const [doaList, setDoaList] = useState<Doa[]>([]);
   const [doaLoading, setDoaLoading] = useState(false);
   const [doaError, setDoaError] = useState("");
@@ -954,22 +1087,15 @@ function QuranView() {
   const [openDoaId, setOpenDoaId] = useState("");
   const [doaLimit, setDoaLimit] = useState(24);
 
-  const stopAudio = useCallback(() => {
-    audioRef.current?.pause();
-    audioRef.current = null;
-    setPlayingKey("");
-  }, []);
-  useEffect(() => stopAudio, [stopAudio]);
-
   const loadDetail = useCallback(async (nomor: number) => {
     setSelected(nomor);
     setDetailLoading(true); setDetailError(""); setAudioMsg("");
     setTafsir([]); setOpenTafsir(null); setShowDesc(false);
-    stopAudio();
+    /* Murotal yang sedang bunyi sengaja TIDAK dimatikan saat ganti surat/halaman. */
     try { setDetail(await client.getSurat({ nomor })); }
     catch (e) { setDetail(null); setDetailError(errMsg(e)); }
     finally { setDetailLoading(false); }
-  }, [stopAudio]);
+  }, []);
 
   const loadList = useCallback(async () => {
     setListLoading(true); setListError("");
@@ -1001,23 +1127,14 @@ function QuranView() {
   }, [tab, loadDoa]);
 
   const toggleAyatAudio = (ayatNomor: number, audio: Record<string, string>) => {
-    const key = `${selected}-${ayatNomor}`;
-    if (playingKey === key) { stopAudio(); return; }
     const url = audio[qari] ?? Object.values(audio)[0];
     if (!url) { setAudioMsg("Audio ayat ini belum tersedia."); return; }
-    stopAudio(); setAudioMsg("");
-    const el = new Audio(url);
-    audioRef.current = el;
-    el.onended = () => setPlayingKey("");
-    el.onerror = () => {
-      setPlayingKey("");
-      setAudioMsg("Murotal tidak dapat diputar di sini. Buka sumbernya di EQuran.id.");
-    };
-    setPlayingKey(key);
-    void el.play().catch(() => {
-      setPlayingKey("");
-      setAudioMsg("Murotal tidak dapat diputar di sini. Buka sumbernya di EQuran.id.");
-    });
+    setAudioMsg("");
+    playAudio(url, `${detail?.namaLatin ?? "Surat"} ayat ${ayatNomor} · ${QARI[qari] ?? "Murotal"}`);
+  };
+  const isAyatPlaying = (audio: Record<string, string>) => {
+    const url = audio[qari] ?? Object.values(audio)[0];
+    return !!url && url === nowPlayingSrc && isPlaying;
   };
 
   const toggleTafsir = async (ayatNomor: number) => {
@@ -1116,17 +1233,17 @@ function QuranView() {
             </div>
           </div>
         ) : (
-          <div className="mt-5 grid items-start gap-5 lg:grid-cols-4">
-            <div className="lg:sticky lg:top-[calc(var(--safe-area-inset-top)+5.5rem)]">
+          <div className="mt-5 grid min-w-0 items-start gap-5 lg:grid-cols-4">
+            <div className="min-w-0 lg:sticky lg:top-[calc(var(--safe-area-inset-top)+5.5rem)]">
               <label className="flex items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface)] px-4 py-3">
                 <Search size={18} className="shrink-0 text-[var(--muted)]" />
                 <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Cari surat / arti / nomor…"
                   className="w-full min-w-0 bg-transparent text-sm" aria-label="Cari surat" />
               </label>
-              <div className="mt-3 flex gap-2 overflow-x-auto pb-1 lg:max-h-[62vh] lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden lg:pr-1">
+              <div className="mt-3 flex max-w-full gap-2 overflow-x-auto pb-1 lg:max-h-[62vh] lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden lg:pr-1">
                 {filteredSurat.map((s) => (
                   <button key={s.nomor} onClick={() => void loadDetail(s.nomor)}
-                    className={`flex shrink-0 items-center gap-3 rounded-3xl px-4 py-3 text-left lg:w-full ${s.nomor === selected ? "bg-[var(--green)] text-white" : "bg-[var(--surface)] text-[var(--ink)]"}`}>
+                    className={`flex w-[76vw] max-w-[19rem] shrink-0 items-center gap-3 rounded-3xl px-4 py-3 text-left sm:w-72 lg:w-full lg:max-w-none ${s.nomor === selected ? "bg-[var(--green)] text-white" : "bg-[var(--surface)] text-[var(--ink)]"}`}>
                     <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-full text-sm font-bold ${s.nomor === selected ? "bg-white/15 text-[var(--gold-soft)]" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
                       {s.nomor}
                     </span>
@@ -1145,7 +1262,7 @@ function QuranView() {
               </div>
             </div>
 
-            <section className="rounded-[2rem] bg-[var(--surface)] p-6 shadow-sm sm:p-8 lg:col-span-3"
+            <section className="min-w-0 max-w-full rounded-[2rem] bg-[var(--surface)] p-5 shadow-sm sm:p-8 lg:col-span-3"
               aria-label={detail ? detail.namaLatin : "Detail surat"}>
               {detailLoading ? (
                 <p className="py-10 text-center text-sm text-[var(--muted)]">Memuat surat…</p>
@@ -1172,7 +1289,7 @@ function QuranView() {
 
                   {detail.deskripsi && (
                     <div className="mt-4">
-                      <p className={`text-sm leading-relaxed text-[var(--muted)] [overflow-wrap:anywhere] ${showDesc ? "" : "line-clamp-3"}`}>
+                      <p className={`max-w-full text-sm leading-relaxed text-[var(--muted)] [overflow-wrap:anywhere] ${showDesc ? "" : "line-clamp-3"}`}>
                         {detail.deskripsi}
                       </p>
                       <button onClick={() => setShowDesc(!showDesc)} className="mt-1 text-sm font-bold text-[var(--green2)]">
@@ -1186,30 +1303,30 @@ function QuranView() {
                       <Headphones size={18} className="text-[var(--gold)]" /> Murotal full surat
                     </p>
                     <label className={`${labelCls} mt-4`}>Qari</label>
-                    <select className={inputCls} value={qari} onChange={(e) => { setQari(e.target.value); stopAudio(); }}
+                    <select className={inputCls} value={qari} onChange={(e) => setQari(e.target.value)}
                       aria-label="Pilih qari murotal">
                       {Object.entries(QARI).map(([k, name]) => (
                         <option key={k} value={k}>{name}</option>
                       ))}
                     </select>
                     {fullAudio ? (
-                      <audio
-                        key={fullAudio}
-                        controls
-                        preload="none"
-                        src={fullAudio}
-                        className="mt-4 w-full"
-                        aria-label={`Murotal ${detail.namaLatin} oleh ${QARI[qari] ?? "qari"}`}
-                        onError={() => setAudioMsg("Murotal tidak dapat diputar di sini. Buka sumbernya di EQuran.id.")}
-                      />
+                      <button
+                        onClick={() => playAudio(fullAudio, `${detail.namaLatin} (full) · ${QARI[qari] ?? "Murotal"}`)}
+                        className="mt-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--green)] px-5 py-3.5 text-sm font-bold text-white">
+                        {fullAudio === nowPlayingSrc && isPlaying ? <Pause size={17} /> : <Play size={17} />}
+                        {fullAudio === nowPlayingSrc && isPlaying ? "Jeda murotal" : `Putar ${detail.namaLatin} full`}
+                      </button>
                     ) : (
                       <p className="mt-3 text-sm text-[var(--muted)]">Audio full surat ini belum tersedia.</p>
                     )}
-                    <p className="mt-2 text-xs text-[var(--muted)]">Audio murotal dari EQuran.id. Tiap ayat di bawah juga bisa diputar sendiri-sendiri.</p>
+                    <p className="mt-2 text-xs leading-relaxed text-[var(--muted)]">
+                      Audio murotal dari EQuran.id. Pemutarnya menempel di bawah layar dan
+                      tetap bunyi walau pindah halaman. Tiap ayat di bawah juga bisa diputar sendiri-sendiri.
+                    </p>
                   </div>
-                  {audioMsg && (
+                  {(audioMsg || audioError) && (
                     <p className="mt-4 rounded-2xl bg-[var(--gold-soft)]/50 px-4 py-3 text-sm font-semibold text-[var(--ink)] [overflow-wrap:anywhere]">
-                      {audioMsg}{" "}
+                      {audioMsg || audioError}{" "}
                       <a href="https://equran.id" target="_blank" rel="noopener" className="font-bold text-[var(--green)]">
                         EQuran.id - Al Quran Digital Bahasa Indonesia
                       </a>
@@ -1218,11 +1335,11 @@ function QuranView() {
 
                   <ol className="divide-y divide-[var(--line)]/70">
                     {detail.ayat.map((a) => {
-                      const key = `${detail.nomor}-${a.nomor}`;
                       const tafsirAyat = tafsir.find((t) => t.ayat === a.nomor);
+                      const ayatPlaying = isAyatPlaying(a.audio);
                       return (
-                        <li key={a.nomor} className="py-5">
-                          <p className="font-arabic text-right text-[1.7rem] leading-[2.2]" dir="rtl" lang="ar">
+                        <li key={a.nomor} className="min-w-0 py-5">
+                          <p className="font-arabic max-w-full text-right text-[1.55rem] leading-[2.15] sm:text-[1.7rem]" dir="rtl" lang="ar">
                             {a.arab} <span className="text-[var(--gold)]">﴿{a.nomor}﴾</span>
                           </p>
                           {a.latin && <p className="mt-2 text-sm italic leading-relaxed text-[var(--muted)] [overflow-wrap:anywhere]">{a.latin}</p>}
@@ -1231,9 +1348,9 @@ function QuranView() {
                           </p>
                           <div className="mt-3 flex flex-wrap gap-2">
                             <button onClick={() => toggleAyatAudio(a.nomor, a.audio)}
-                              className={`flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-bold ${playingKey === key ? "bg-[var(--green)] text-white" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
-                              {playingKey === key ? <Pause size={15} /> : <Play size={15} />}
-                              {playingKey === key ? "Jeda" : "Putar ayat"}
+                              className={`flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-bold ${ayatPlaying ? "bg-[var(--green)] text-white" : "bg-[var(--green-soft)] text-[var(--green)]"}`}>
+                              {ayatPlaying ? <Pause size={15} /> : <Play size={15} />}
+                              {ayatPlaying ? "Jeda" : "Putar ayat"}
                             </button>
                             <button onClick={() => void toggleTafsir(a.nomor)}
                               className="flex items-center gap-1.5 rounded-full bg-[var(--cream)] px-4 py-2 text-sm font-bold text-[var(--green)]">
@@ -1382,13 +1499,56 @@ function QuranView() {
 }
 
 /* ================= SEBARAN MZ ================= */
-function SebaranView({ majelis, loading, go, openMz }: {
+function SebaranView({ majelis, loading, go, openMz, sebaran, setSebaran, isOwner }: {
   majelis: Majelis[]; loading: boolean; go: (v: View) => void; openMz: (id: number) => void;
+  sebaran: Sebaran[]; setSebaran: (s: Sebaran[]) => void; isOwner: boolean;
 }) {
   const [q, setQ] = useState("");
   const [myPoint, setMyPoint] = useState<{ lat: number; lng: number } | null>(null);
   const [pointInput, setPointInput] = useState("");
   const [nearMsg, setNearMsg] = useState("");
+  const [editMode, setEditMode] = useState(false);
+  const [drafts, setDrafts] = useState<Record<number, { place: string; note: string }>>({});
+  const [newRow, setNewRow] = useState({ place: "", note: "" });
+  const [sebaranMsg, setSebaranMsg] = useState("");
+  const [sebaranBusy, setSebaranBusy] = useState(0);
+  const officialList: Sebaran[] = sebaran.length
+    ? sebaran
+    : SEBARAN.map((s, i) => ({ id: -(i + 1), place: s.place, note: s.note }));
+  const saveRow = async (row: Sebaran) => {
+    const draft = drafts[row.id] ?? { place: row.place, note: row.note };
+    setSebaranBusy(row.id); setSebaranMsg("");
+    try {
+      const saved = await client.saveSebaran({
+        id: row.id > 0 ? row.id : null, place: draft.place, note: draft.note,
+      });
+      setSebaran(row.id > 0
+        ? sebaran.map((s) => (s.id === saved.id ? saved : s))
+        : [...sebaran, saved]);
+      setSebaranMsg(`"${saved.place}" tersimpan di database aplikasi dan langsung tampil untuk semua pengunjung.`);
+    } catch (e) { setSebaranMsg(errMsg(e)); }
+    finally { setSebaranBusy(0); }
+  };
+  const removeRow = async (row: Sebaran) => {
+    if (row.id <= 0) return;
+    setSebaranBusy(row.id); setSebaranMsg("");
+    try {
+      await client.deleteSebaran({ id: row.id });
+      setSebaran(sebaran.filter((s) => s.id !== row.id));
+      setSebaranMsg(`"${row.place}" dihapus dari daftar sebaran.`);
+    } catch (e) { setSebaranMsg(errMsg(e)); }
+    finally { setSebaranBusy(0); }
+  };
+  const addRow = async () => {
+    setSebaranBusy(-1); setSebaranMsg("");
+    try {
+      const saved = await client.saveSebaran({ id: null, place: newRow.place, note: newRow.note });
+      setSebaran([...sebaran, saved]);
+      setNewRow({ place: "", note: "" });
+      setSebaranMsg(`"${saved.place}" ditambahkan ke daftar sebaran.`);
+    } catch (e) { setSebaranMsg(errMsg(e)); }
+    finally { setSebaranBusy(0); }
+  };
   const withDist = majelis.map((m) => ({
     m,
     km: myPoint && hasCoords(m)
@@ -1430,21 +1590,83 @@ function SebaranView({ majelis, loading, go, openMz }: {
         Majelis Zikir BKMZ Jakarta di bawah naungan Yayasan Abdul Khalik Fajduani, sebagaimana tercatat di
         bkmz.my.id. Setiap MZ yang sudah masuk dapat membuka mikroweb-nya sendiri di bawah.
       </p>
-      <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {SEBARAN.map((s) => (
-          <article key={s.place} className="rounded-[1.8rem] bg-[var(--surface)] p-6 shadow-sm">
-            <span className="grid h-11 w-11 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]">
-              <MapPin size={20} />
-            </span>
-            <h2 className="font-display mt-3 text-xl font-bold leading-snug text-[var(--green)]">{s.place}</h2>
-            <p className="mt-1.5 text-sm leading-relaxed text-[var(--muted)]">{s.note}</p>
+      {isOwner && (
+        <div className="mt-5 rounded-[1.8rem] border border-[var(--gold)] bg-[var(--gold-soft)]/40 p-5">
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="min-w-0 flex-1 text-sm leading-relaxed text-[var(--ink)]">
+              <b>Pengelola BKMZ:</b> daftar sebaran ini sekarang tersimpan di database
+              aplikasi (pengganti spreadsheet lama) dan bisa diubah langsung dari sini —
+              tidak perlu lagi mengedit kode atau sheet GAS.
+            </p>
+            <button onClick={() => setEditMode(!editMode)} aria-expanded={editMode}
+              className="flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--green)] px-5 py-2.5 text-sm font-bold text-white">
+              <Pencil size={15} /> {editMode ? "Selesai mengedit" : "Edit daftar sebaran"}
+            </button>
+          </div>
+          {sebaranMsg && <p className="mt-3 rounded-2xl bg-white/80 px-4 py-2.5 text-sm font-semibold text-[var(--green)] [overflow-wrap:anywhere]">{sebaranMsg}</p>}
+          {editMode && (
+            <div className="mt-4 grid gap-3 rounded-3xl bg-white/80 p-4 sm:grid-cols-[1fr_1.4fr_auto]">
+              <input className={inputCls} value={newRow.place} maxLength={120}
+                placeholder="MZ baru, misalnya MZ Banyuwangi" aria-label="Nama MZ baru"
+                onChange={(e) => setNewRow({ ...newRow, place: e.target.value })} />
+              <input className={inputCls} value={newRow.note} maxLength={500}
+                placeholder="Keterangan / alamat singkat" aria-label="Keterangan MZ baru"
+                onChange={(e) => setNewRow({ ...newRow, note: e.target.value })} />
+              <button disabled={sebaranBusy !== 0 || newRow.place.trim().length < 2}
+                onClick={() => void addRow()}
+                className="flex items-center justify-center gap-1.5 rounded-full bg-[var(--green)] px-5 py-3 text-sm font-bold text-white disabled:opacity-40">
+                <Plus size={15} /> Tambah MZ
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+        {officialList.map((s) => (
+          <article key={s.id} className="rounded-[1.6rem] bg-[var(--surface)] p-4 shadow-sm sm:p-5">
+            {editMode && isOwner ? (
+              <div className="space-y-2.5">
+                <input className={inputCls} maxLength={120} aria-label={`Nama ${s.place}`}
+                  value={drafts[s.id]?.place ?? s.place}
+                  onChange={(e) => setDrafts({ ...drafts, [s.id]: { place: e.target.value, note: drafts[s.id]?.note ?? s.note } })} />
+                <textarea className={inputCls} rows={3} maxLength={500} aria-label={`Keterangan ${s.place}`}
+                  value={drafts[s.id]?.note ?? s.note}
+                  onChange={(e) => setDrafts({ ...drafts, [s.id]: { place: drafts[s.id]?.place ?? s.place, note: e.target.value } })} />
+                <div className="flex flex-wrap gap-2">
+                  <button disabled={sebaranBusy !== 0} onClick={() => void saveRow(s)}
+                    className="rounded-full bg-[var(--green)] px-4 py-2 text-sm font-bold text-white disabled:opacity-40">
+                    {sebaranBusy === s.id ? "Menyimpan…" : "Simpan"}
+                  </button>
+                  {s.id > 0 && (
+                    <button disabled={sebaranBusy !== 0} onClick={() => void removeRow(s)}
+                      className="flex items-center gap-1 rounded-full bg-red-50 px-4 py-2 text-sm font-bold text-red-700 disabled:opacity-40">
+                      <Trash2 size={14} /> Hapus
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex gap-3.5">
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]">
+                  <MapPin size={18} />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="font-display text-lg font-bold leading-snug text-[var(--green)] [overflow-wrap:anywhere]">{s.place}</h2>
+                  <p className="mt-1 text-sm leading-relaxed text-[var(--muted)] [overflow-wrap:anywhere]">{s.note}</p>
+                </div>
+              </div>
+            )}
           </article>
         ))}
-        <button onClick={() => go("profil")} className="rounded-[1.8rem] bg-[var(--green)] p-6 text-left text-white shadow-sm">
-          <span className="grid h-11 w-11 place-items-center rounded-full bg-white/15 text-[var(--gold-soft)]"><Plus size={20} /></span>
-          <span className="font-display mt-3 block text-xl font-bold">MZ Anda belum tampil?</span>
-          <span className="mt-1.5 block text-sm leading-relaxed text-white/85">
-            Masuk lalu buat mikroweb MZ Anda: profil, alamat, dan jadwal wiridnya tampil di sini.
+        <button onClick={() => go("profil")} className="rounded-[1.6rem] bg-[var(--green)] p-4 text-left text-white shadow-sm sm:p-5">
+          <span className="flex gap-3.5">
+            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white/15 text-[var(--gold-soft)]"><Plus size={18} /></span>
+            <span className="min-w-0">
+              <span className="font-display block text-lg font-bold leading-snug">MZ Anda belum tampil?</span>
+              <span className="mt-1 block text-sm leading-relaxed text-white/85">
+                Masuk lalu buat mikroweb MZ Anda: profil, alamat, dan jadwal wiridnya tampil di sini.
+              </span>
+            </span>
           </span>
         </button>
       </div>
@@ -1494,7 +1716,7 @@ function SebaranView({ majelis, loading, go, openMz }: {
       {loading ? (
         <p className="mt-6 text-sm text-[var(--muted)]">Memuat daftar MZ…</p>
       ) : filtered.length ? (
-        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
           {filtered.map(({ m, km }) => (
             <MajelisCard key={m.id} m={m} km={km} onOpen={() => openMz(m.id)} />
           ))}
@@ -1543,6 +1765,50 @@ function MajelisCard({ m, km, onOpen }: { m: Majelis; km?: number | null; onOpen
           ))}
           {m.wiridTime && <span className="rounded-full bg-[var(--cream)] px-2.5 py-1 text-xs font-bold text-[var(--ink)]">{m.wiridTime}</span>}
         </span>
+        {m.photos.length > 0 && (
+          <button onClick={onOpen} className="mt-4 block w-full text-left"
+            aria-label={`Lihat galeri foto ${m.name}`}>
+            <span className="grid grid-cols-4 gap-1.5">
+              {m.photos.slice(0, 4).map((p) => (
+                <img key={p.id} src={p.url} alt={p.caption || `Foto pendukung ${m.name}`}
+                  className="h-14 w-full rounded-xl object-cover" />
+              ))}
+            </span>
+            <span className="mt-1.5 block text-xs font-semibold text-[var(--muted)]">
+              {m.photos.length} foto MZ{m.photos.length > 4 ? " · ketuk untuk semua" : ""}
+            </span>
+          </button>
+        )}
+        {m.pengurus.length > 0 && (
+          <div className="mt-4">
+            <p className="text-xs font-bold uppercase tracking-wide text-[var(--muted)]">Pengurus</p>
+            <ul className="mt-2 space-y-2">
+              {m.pengurus.slice(0, 3).map((p, i) => (
+                <li key={i} className="flex items-center gap-2.5">
+                  {p.photoUrl ? (
+                    <span className="arch-bg grid h-11 w-11 shrink-0 place-items-end justify-items-center rounded-full">
+                      <img src={p.photoUrl} alt={`Foto ${p.name}`}
+                        className="popout max-h-11 w-auto max-w-11 object-contain" />
+                    </span>
+                  ) : (
+                    <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--green-soft)] text-[var(--green)]">
+                      <User size={18} />
+                    </span>
+                  )}
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-bold">{p.name}</span>
+                    {p.role && <span className="block truncate text-xs text-[var(--muted)]">{p.role}</span>}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {m.pengurus.length > 3 && (
+              <p className="mt-1.5 text-xs font-semibold text-[var(--muted)]">
+                +{m.pengurus.length - 3} pengurus lain di mikroweb
+              </p>
+            )}
+          </div>
+        )}
         <span className="mt-4 flex flex-wrap gap-x-4 gap-y-2">
           <a href={mzTvHash(m.id)}
             className="flex items-center gap-1.5 text-sm font-bold text-[var(--green2)]">
@@ -1713,7 +1979,7 @@ function MzTvBoard({ m, go, remotePrayer, agenda, autoTv = false }: {
             <span className="[overflow-wrap:anywhere]">{m.address || m.region}</span>
           </p>
         </div>
-        <div className="flex shrink-0 flex-col items-end gap-2">
+        <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto sm:flex-col sm:items-end">
           {tvMode ? (
             <>
               <button onClick={goFullscreen}
@@ -1792,6 +2058,27 @@ function MzTvBoard({ m, go, remotePrayer, agenda, autoTv = false }: {
           <p className="mt-2 flex-1 whitespace-pre-wrap text-[15px] leading-relaxed [overflow-wrap:anywhere]">
             {activeSlide.body}
           </p>
+          {activeSlide.title === "Pengurus MZ" && m.pengurus.some((p) => p.photoUrl) && (
+            <div className="mt-3 flex flex-wrap gap-3">
+              {m.pengurus.filter((p) => p.photoUrl).slice(0, 6).map((p, i) => (
+                <figure key={i} className="w-20 text-center">
+                  <span className="arch-bg grid h-20 place-items-end justify-items-center rounded-3xl">
+                    <img src={p.photoUrl!} alt={`Foto ${p.name}`}
+                      className="popout max-h-20 w-auto max-w-full object-contain" />
+                  </span>
+                  <figcaption className="mt-1 truncate text-xs font-bold">{p.name}</figcaption>
+                </figure>
+              ))}
+            </div>
+          )}
+          {activeSlide.title === "Profil MZ" && m.photos.length > 0 && (
+            <div className="mt-3 grid grid-cols-4 gap-2">
+              {m.photos.slice(0, 4).map((p) => (
+                <img key={p.id} src={p.url} alt={p.caption || `Foto ${m.name}`}
+                  className="h-16 w-full rounded-2xl object-cover sm:h-20" />
+              ))}
+            </div>
+          )}
           <div className="mt-4 flex flex-wrap gap-1.5" aria-label="Pilih slide info">
             {slides.map((s, i) => (
               <button key={s.title} onClick={() => setSlide(i)} aria-label={`Slide ${s.title}`}
@@ -1804,20 +2091,20 @@ function MzTvBoard({ m, go, remotePrayer, agenda, autoTv = false }: {
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-2 px-5 pb-5 sm:px-7 sm:pb-7">
+      <div className="grid grid-cols-3 gap-2 px-4 pb-5 sm:flex sm:flex-wrap sm:px-7 sm:pb-7">
         {times.map((t) => {
           const isNext = next?.name === t.name;
           return (
             <div key={t.name}
-              className={`min-w-[6.2rem] flex-1 rounded-3xl px-3 py-3.5 text-center ${isNext ? "bg-[var(--gold-soft)] text-[var(--green)]" : "bg-white/10 text-white"}`}>
-              <p className={`text-[11px] font-bold uppercase tracking-widest ${isNext ? "" : "text-[var(--gold-soft)]"}`}>{t.name}</p>
-              <p className="font-display text-[clamp(1.35rem,5vw,2rem)] font-bold leading-tight tabular-nums">{t.time}</p>
+              className={`min-w-0 rounded-2xl px-2 py-3 text-center sm:min-w-[6.2rem] sm:flex-1 sm:rounded-3xl sm:px-3 sm:py-3.5 ${isNext ? "bg-[var(--gold-soft)] text-[var(--green)]" : "bg-white/10 text-white"}`}>
+              <p className={`text-[10px] font-bold uppercase tracking-wider sm:text-[11px] sm:tracking-widest ${isNext ? "" : "text-[var(--gold-soft)]"}`}>{t.name}</p>
+              <p className="font-display text-[clamp(1.15rem,5.5vw,2rem)] font-bold leading-tight tabular-nums">{t.time}</p>
               {mainNames.includes(t.name) && iqomah > 0 ? (
-                <p className={`text-xs font-semibold ${isNext ? "" : "text-white/75"}`}>
+                <p className={`text-[10px] font-semibold sm:text-xs ${isNext ? "" : "text-white/75"}`}>
                   Iqomah {fmtMins(minsOf(t.time) + iqomah)}
                 </p>
               ) : (
-                <p className={`text-xs ${isNext ? "" : "text-white/50"}`}>—</p>
+                <p className={`text-[10px] sm:text-xs ${isNext ? "" : "text-white/50"}`}>—</p>
               )}
             </div>
           );
@@ -1835,7 +2122,7 @@ function MzTvBoard({ m, go, remotePrayer, agenda, autoTv = false }: {
 
   return tvMode ? (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-[var(--green)] px-3 pb-6 pt-[max(1rem,var(--safe-area-inset-top))] sm:px-6">
-      <div className="mx-auto flex min-h-full w-full max-w-7xl items-center">
+      <div className="mx-auto flex min-h-full w-full max-w-[118rem] items-center">
         <div className="w-full">{board}</div>
       </div>
     </div>
@@ -1883,19 +2170,39 @@ function Microweb({ m, back, go, remotePrayer, agenda }: {
             {m.panoramaUrl && (
               <a href={m.panoramaUrl} target="_blank" rel="noopener"
                 className="flex items-center gap-1.5 rounded-full bg-[var(--gold-soft)] px-4 py-2.5 text-sm font-bold text-[var(--green)]">
-                <Camera size={15} /> Tur foto 360°
+                <Camera size={15} /> Buka tur foto 360°
               </a>
             )}
           </div>
+          {m.panoramaUrl && (
+            <p className="mt-2 text-xs leading-relaxed text-[var(--muted)]">
+              Tur 360° dibuka di tab baru (bingkai aplikasi tidak mengizinkan iframe
+              tertanam):{" "}
+              <a href={m.panoramaUrl} target="_blank" rel="noopener"
+                className="font-semibold text-[var(--green2)] [overflow-wrap:anywhere]">{m.panoramaUrl}</a>
+            </p>
+          )}
           {m.pengurus.length > 0 && (
             <>
               <h3 className="font-display mt-7 text-xl font-bold text-[var(--green)]">Pengurus MZ</h3>
               <ul className="mt-3 grid gap-2 sm:grid-cols-2">
                 {m.pengurus.map((p, i) => (
-                  <li key={i} className="rounded-2xl bg-[var(--cream)] px-4 py-3">
-                    <span className="block text-sm font-bold [overflow-wrap:anywhere]">{p.name}</span>
-                    <span className="block text-xs text-[var(--muted)] [overflow-wrap:anywhere]">
-                      {[p.role, p.phone].filter(Boolean).join(" · ")}
+                  <li key={i} className="flex items-center gap-3 rounded-2xl bg-[var(--cream)] px-4 py-3">
+                    {p.photoUrl ? (
+                      <span className="arch-bg grid h-16 w-16 shrink-0 place-items-end justify-items-center rounded-3xl">
+                        <img src={p.photoUrl} alt={`Foto ${p.name}`}
+                          className="popout max-h-16 w-auto max-w-full object-contain" />
+                      </span>
+                    ) : (
+                      <span className="grid h-16 w-16 shrink-0 place-items-center rounded-3xl bg-white text-[var(--muted)]">
+                        <User size={24} />
+                      </span>
+                    )}
+                    <span className="min-w-0">
+                      <span className="block text-sm font-bold [overflow-wrap:anywhere]">{p.name}</span>
+                      <span className="block text-xs text-[var(--muted)] [overflow-wrap:anywhere]">
+                        {[p.role, p.phone].filter(Boolean).join(" · ")}
+                      </span>
                     </span>
                   </li>
                 ))}
@@ -2438,6 +2745,27 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
     } catch (e) { setMsg(errMsg(e)); }
     finally { setPhotoBusy(false); }
   };
+  const uploadPengurusPhoto = async (file: File, name: string) => {
+    if (!name.trim()) { setMsg("Isi nama pengurus dulu, simpan mikroweb, baru unggah fotonya."); return; }
+    if (file.size > 8 * 1024 * 1024) { setMsg("Foto pengurus melebihi batas 8 MB."); return; }
+    if (file.type !== "image/jpeg" && file.type !== "image/png" && file.type !== "image/webp") {
+      setMsg("Format foto pengurus harus JPG, PNG, atau WebP. PNG transparan tampil pop-out tanpa dipotong.");
+      return;
+    }
+    setPhotoBusy(true); setMsg("");
+    try {
+      const grant = await client.createPhotoUpload({ size: file.size, contentType: file.type });
+      const receipt = await uploadBlob(grant, file);
+      const saved = await client.finalizePhotoUpload({
+        receipt, caption: name.trim(), asProfile: false,
+        purpose: "pengurus", pengurusName: name.trim(),
+      });
+      replaceMine(saved);
+      setPengurus(saved.pengurus.map((p) => ({ name: p.name, role: p.role, phone: p.phone })));
+      setMsg(`Foto pengurus ${name.trim()} tersimpan dan tampil di kartu sebaran, mikroweb, dan layar TV.`);
+    } catch (e) { setMsg(errMsg(e)); }
+    finally { setPhotoBusy(false); }
+  };
   const removePhoto = async (photoId: number) => {
     setPhotoBusy(true); setMsg("");
     try {
@@ -2575,7 +2903,8 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
               <span className={labelCls}>Pengurus MZ (boleh beberapa orang)</span>
               <div className="space-y-2">
                 {pengurus.map((p, i) => (
-                  <div key={i} className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
+                  <div key={i} className="rounded-3xl bg-[var(--cream)] p-3">
+                  <div className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
                     <input className={inputCls} value={p.name} maxLength={80} placeholder="Nama pengurus"
                       aria-label={`Nama pengurus ${i + 1}`}
                       onChange={(e) => setPengurus(pengurus.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
@@ -2590,6 +2919,37 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
                       className="grid h-11 w-11 place-items-center self-center rounded-full bg-red-50 text-red-700">
                       <Trash2 size={16} />
                     </button>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                    {mine?.pengurus.find((x) => x.name.trim().toLowerCase() === p.name.trim().toLowerCase())?.photoUrl ? (
+                      <span className="arch-bg grid h-16 w-16 shrink-0 place-items-end justify-items-center rounded-3xl">
+                        <img
+                          src={mine.pengurus.find((x) => x.name.trim().toLowerCase() === p.name.trim().toLowerCase())!.photoUrl!}
+                          alt={`Foto ${p.name}`}
+                          className="popout max-h-16 w-auto max-w-full object-contain" />
+                      </span>
+                    ) : (
+                      <span className="grid h-16 w-16 shrink-0 place-items-center rounded-3xl bg-white text-[var(--muted)]">
+                        <User size={24} />
+                      </span>
+                    )}
+                    <label className="min-w-0 flex-1">
+                      <span className="block text-xs font-bold text-[var(--green)]">
+                        Foto pengurus ini {mine ? "" : "(terbitkan mikroweb dulu)"}
+                      </span>
+                      <input type="file" accept="image/jpeg,image/png,image/webp" disabled={!mine || photoBusy}
+                        aria-label={`Unggah foto ${p.name || `pengurus ${i + 1}`}`}
+                        className="mt-1 w-full text-sm disabled:opacity-50"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) void uploadPengurusPhoto(f, p.name);
+                          e.target.value = "";
+                        }} />
+                      <span className="mt-0.5 block text-xs text-[var(--muted)]">
+                        PNG transparan tampil pop-out utuh, tidak dipotong. Foto melekat pada nama ini.
+                      </span>
+                    </label>
+                  </div>
                   </div>
                 ))}
               </div>
@@ -2692,7 +3052,7 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
                     <div className="mt-4 grid grid-cols-3 gap-2 sm:grid-cols-4">
                       {mine.photos.map((p) => (
                         <figure key={p.id} className="relative">
-                          <img src={p.url} alt={p.caption || `Foto ${mine.name}`} className="h-20 w-full rounded-2xl object-cover" />
+                          <img src={drivePhotoUrl(p.url)} alt={p.caption || `Foto ${mine.name}`} className="h-20 w-full rounded-2xl object-cover" />
                           <button type="button" disabled={photoBusy} aria-label="Hapus foto ini"
                             onClick={() => void removePhoto(p.id)}
                             className="absolute right-1.5 top-1.5 grid h-7 w-7 place-items-center rounded-full bg-white/90 text-red-700">
@@ -2735,8 +3095,10 @@ function ProfilView({ session, majelis, setMajelis, openMz }: {
                   placeholder="https://… tautan panorama / Street View MZ"
                   onChange={(e) => setForm({ ...form, panoramaUrl: e.target.value })} />
                 <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
-                  Bingkai aplikasi ini tidak mengizinkan iframe tertanam, jadi tur 360° dibuka
-                  sebagai tautan di tab baru dari mikroweb MZ.
+                  Boleh menempel tautannya saja atau kode iframe utuh dari Google Maps —
+                  tautan di dalam iframe diambil otomatis saat disimpan. Bingkai aplikasi
+                  ini tidak mengizinkan iframe tertanam, jadi tur 360° dibuka sebagai
+                  tautan di tab baru dari mikroweb MZ.
                 </p>
               </div>
             </div>

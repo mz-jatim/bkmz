@@ -17,6 +17,13 @@
   --line:#e2d5b8;
 }
 html{scroll-behavior:smooth}
+/* Penjaga responsif: tidak ada elemen yang boleh memaksa halaman melebar
+   melebihi layar HP (penyebab teks Al-Qur'an terpotong di kanan). */
+*,*::before,*::after{box-sizing:border-box}
+img,audio,video,select,input,textarea{max-width:100%}
+audio{width:100%}
+.grid>*{min-width:0}
+.flex>*{min-width:0}
 /* Monitor desktop lebar: skala huruf naik agar tidak tampak kecil di tengah layar */
 @media (min-width:1536px){html{font-size:17.5px}}
 body{background:var(--cream);color:var(--ink);font-family:'Plus Jakarta Sans',system-ui,sans-serif}
