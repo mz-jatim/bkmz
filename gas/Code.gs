@@ -18,6 +18,7 @@ var MAJELIS_COLS = ['id','owner_key','name','region','address','wirid_days','wir
   'photo_url','photos','updated_at'];
 var AGENDA_COLS = ['id','kind','title','date','time','place','description'];
 var NDY_COLS = ['id','title','body'];
+var SEBARAN_COLS = ['id','place','note'];
 var JSON_COLS = { wirid_days:1, pengurus:1, facilities:1, photos:1 };
 /* ID Spreadsheet & folder Drive BKMZ (boleh diganti, kosongkan untuk buat baru) */
 var SPREADSHEET_ID_TETAP = '1JuLQg0j20SrHn98LkvgDvctyoNFG3Z7Kk8D0xYRa7Sk';
@@ -28,6 +29,7 @@ function setup() {
   sheet('majelis', MAJELIS_COLS);
   sheet('agenda', AGENDA_COLS);
   sheet('ndy', NDY_COLS);
+  sheet('sebaran', SEBARAN_COLS);
   photoFolder();
   Logger.log('Setup selesai. Sheet dan folder foto siap.');
 }
@@ -43,11 +45,17 @@ function doPost(e) {
     if (a === 'uploadPhoto') return out({ ok:true, data: uploadPhoto(req) });
     if (a === 'deletePhoto') return out({ ok:true, data: deletePhoto(req) });
     if (a === 'listAgenda') return out({ ok:true, data: readAll('agenda', AGENDA_COLS).reverse() });
+    if (a === 'listSebaran') return out({ ok:true, data: readAll('sebaran', SEBARAN_COLS) });
     if (a === 'listNdy') return out({ ok:true, data: readAll('ndy', NDY_COLS) });
-    if (a === 'addAgenda' || a === 'deleteAgenda' || a === 'updateNdy') {
+    if (a === 'addAgenda' || a === 'deleteAgenda' || a === 'updateNdy' || a === 'saveSebaran' || a === 'deleteSebaran') {
       checkAdmin(req);
       if (a === 'addAgenda') return out({ ok:true, data: insertRow('agenda', AGENDA_COLS, req.row || {}) });
       if (a === 'deleteAgenda') return out({ ok:true, data: deleteBy('agenda', AGENDA_COLS, 'id', req.id) });
+      if (a === 'deleteSebaran') return out({ ok:true, data: deleteBy('sebaran', SEBARAN_COLS, 'id', req.id) });
+      if (a === 'saveSebaran') { var sr = req.row || {};
+        if (sr.id) { var si = findRowIndex('sebaran', SEBARAN_COLS, 'id', sr.id);
+          if (si > 0) { writeRow('sebaran', SEBARAN_COLS, si, sr); return out({ ok:true, data: sr }); } }
+        sr.id = null; return out({ ok:true, data: insertRow('sebaran', SEBARAN_COLS, sr) }); }
       return out({ ok:true, data: upsertBy('ndy', NDY_COLS, 'id', req.row || {}) });
     }
     return out({ ok:false, error:'Action tidak dikenal: ' + a });
@@ -178,10 +186,15 @@ function uploadPhoto(req) {
   var file = photoFolder().createFile(blob);
   file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
   var url = 'https://drive.google.com/thumbnail?id=' + file.getId() + '&sz=w1200';
-  var photos = mine.photos || [];
-  photos.push({ id: Date.now(), caption: req.caption || '', url: url, fileId: file.getId() });
-  mine.photos = photos;
-  if (req.asProfile) mine.photo_url = url;
+  if (req.purpose === 'pengurus') {
+    mine.pengurus = (mine.pengurus || []).map(function (x) {
+      if (x.name === req.pengurusName) x.photoUrl = url; return x; });
+  } else {
+    var photos = mine.photos || [];
+    photos.push({ id: Date.now(), caption: req.caption || '', url: url, fileId: file.getId() });
+    mine.photos = photos;
+    if (req.asProfile) mine.photo_url = url;
+  }
   var idx = findRowIndex('majelis', MAJELIS_COLS, 'owner_key', req.ownerKey);
   writeRow('majelis', MAJELIS_COLS, idx, mine);
   return majelisByOwner(req.ownerKey);
